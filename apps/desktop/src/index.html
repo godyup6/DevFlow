@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>DevFlow · 研发工作流</title>
+  <script src="appearance.js"></script>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main id="app">
+    <header id="top" data-tauri-drag-region="deep"></header>
+    <aside id="sidebar"></aside>
+    <section id="workspace" aria-label="工作流编辑区">
+      <div id="emptyProject"></div>
+      <section id="board" aria-label="工作流画布">
+        <div id="tools"></div>
+        <div id="emptyCanvas" hidden>在下方输入任务，或双击画布添加空白节点</div>
+        <div id="plane">
+          <div id="groups"></div>
+          <svg id="lines" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+          <div id="nodes"></div>
+          <div id="guides"></div>
+          <div id="proposalCanvas" hidden></div>
+        </div>
+        <button id="wireInsert" type="button" data-do="insert" title="插入空白节点" aria-label="插入空白节点" hidden></button>
+        <div id="marquee" hidden></div>
+        <div id="wireHint" role="status" hidden></div>
+        <canvas id="minimap" width="338" height="218" aria-label="画布小地图" title="点击或拖动小地图定位" hidden></canvas>
+      </section>
+      <form id="composer" aria-label="工作流编排" autocomplete="off">
+        <div id="replyBar" aria-live="polite" hidden>
+          <button type="button" id="agentReply" hidden></button>
+          <button type="button" id="openOriginal" hidden>打开原会话</button>
+          <button type="button" id="redeliverMessage" hidden>重新唤醒</button>
+          <button type="button" id="copyClaim" hidden>复制领取指令</button>
+          <button type="button" id="stopMessage" hidden>停止</button>
+          <button type="button" id="retryMessage" hidden>重试</button>
+          <button type="button" id="forkMessage" title="从总 Agent 已保存的上下文创建独立会话，仅发送本次指令" hidden>在分支会话中发送</button>
+        </div>
+        <div id="suggestions" aria-label="推荐提示词" role="group" hidden></div>
+        <div id="review" aria-live="polite" hidden></div>
+        <div class="prompt-row">
+          <div id="promptScope"></div>
+          <textarea id="prompt" name="prompt" rows="1" maxlength="20000" aria-label="编排指令"></textarea>
+        </div>
+        <div id="promptError" role="alert"></div>
+        <div class="composer-actions">
+          <label class="composer-choice" id="agentChoice">
+            <select id="aiAgent" aria-label="选择 AI"></select>
+          </label>
+          <span class="vr"></span>
+          <label class="composer-choice" id="modeChoice">
+            <select id="promptMode" aria-label="编排方式">
+              <option value="tasks">添加后续任务</option>
+              <option value="plan">新建平行方案</option>
+              <option value="edit">修改所选任务</option>
+            </select>
+          </label>
+          <span id="fixedMode" hidden></span>
+          <span class="grow"></span>
+          <button type="button" id="quickAdd" title="按逗号或换行拆成任务，直接加入画布">快速添加</button>
+          <button type="button" id="cancelPreview" hidden>取消</button>
+          <button type="submit" class="solid" id="previewPrompt" disabled><span id="submitLabel"></span> <span aria-hidden="true">↵</span></button>
+          <button type="button" class="solid" id="applyPrompt" title="应用修改" hidden>应用</button>
+        </div>
+      </form>
+    </section>
+    <aside id="inspector"></aside>
+    <section id="projectPicker" role="dialog" aria-label="切换项目组" hidden></section>
+    <div id="canvasMenu" role="menu" aria-label="画布操作" hidden></div>
+  </main>
+  <dialog id="modal"></dialog>
+  <div id="toast" role="status"></div>
+  <input type="file" id="loadFile" accept=".json,application/json" hidden>
+  <input type="file" id="loadPlanImage" accept="image/png,image/jpeg,image/webp" hidden>
+  <script src="i18n.js"></script>
+  <script src="icons.js"></script>
+  <script src="services.js"></script>
+  <script src="storage.js"></script>
+  <script src="app.js"></script>
+  <script src="subflows.js"></script>
+  <script src="projects.js"></script>
+  <script src="agents.js"></script>
+  <script src="runs.js"></script>
+  <script src="tasks.js"></script>
+  <script src="swarm.js"></script>
+  <script src="diagrams.js"></script>
+  <script src="plans.js"></script>
+  <script src="code.js"></script>
+  <script src="canvas.js"></script>
+  <script src="commands.js"></script>
+  <script src="proposal.js"></script>
+  <script src="composer.js"></script>
+</body>
+</html>

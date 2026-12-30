@@ -1,0 +1,19 @@
+[package]
+name = "devflow-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+devflow-host.workspace = true
+regex = "1"
+percent-encoding = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sha2 = "0.11"
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+unicode-normalization = "0.1"
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

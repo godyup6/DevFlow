@@ -1,0 +1,234 @@
+use crate::{Error, Result};
+use devflow_host::git_command as command;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Output,
+};
+use uuid::Uuid;
+
+fn output(result: Output) -> Result<Vec<u8>> {
+    if !result.status.success() {
+        let message = String::from_utf8_lossy(&result.stderr);
+        return Err(Error::invalid(format!("Git 操作失败：{}", message.trim())));
+    }
+    Ok(result.stdout)
+}
+
+pub(super) fn text(data: Vec<u8>) -> Result<String> {
+    let data = String::from_utf8(data).map_err(|_| Error::invalid("Git 路径需要使用 UTF-8"))?;
+    Ok(data.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+pub(super) fn bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    output(command(root)?.args(args).output()?)
+}
+
+pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
+    text(bytes(root, args)?)
+}
+
+pub(super) fn check_root(root: &Path) -> Result<()> {
+    let actual = git(root, &["rev-parse", "--show-toplevel"])?;
+    if devflow_host::canonicalize(actual)? != root {
+        return Err(Error::invalid("Git 工作区路径已更换，请核对工程绑定"));
+    }
+    Ok(())
+}
+
+pub(super) fn common(root: &Path) -> Result<PathBuf> {
+    let path = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(devflow_host::canonicalize(path)?)
+}
+
+pub(super) fn resolve(root: &Path, branch: &str) -> Result<String> {
+    let name = format!("refs/heads/{branch}");
+    git(root, &["check-ref-format", &name])
+        .and_then(|_| {
+            git(
+                root,
+                &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
+            )
+        })
+        .map_err(|_| Error::invalid(format!("请先确认本地分支「{branch}」存在且已有初始提交")))
+}
+
+pub(super) fn stage_head(root: &Path, reference: &str) -> Result<Option<String>> {
+    check_root(root)?;
+    if reference
+        .strip_prefix("refs/devflow/integrations/")
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_none()
+    {
+        return Err(Error::Stale);
+    }
+    let result = command(root)?
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .output()?;
+    if result.status.code() == Some(1) {
+        return Ok(None);
+    }
+    text(output(result)?).map(Some)
+}
+
+// Replay an accepted subtree only inside a freshly detached worktree. Leave
+// Git's unmerged index intact so capture cannot publish unresolved conflicts.
+pub(super) fn apply_incoming(root: &Path, base: &str, tip: &str) -> Result<Vec<String>> {
+    let tree = git(root, &["rev-parse", &format!("{tip}^{{tree}}")])?;
+    let delta = commit(root, base, &tree, "DevFlow · 子工作流增量")?;
+    if delta == base {
+        return Ok(vec![]);
+    }
+    let result = command(root)?
+        .args(["cherry-pick", "--no-commit", &delta])
+        .output()?;
+    if result.status.success() {
+        return Ok(vec![]);
+    }
+    let paths = git(
+        root,
+        &["diff", "--name-only", "--diff-filter=U", "-z", "--"],
+    )?;
+    if paths.is_empty() {
+        output(result)?;
+    }
+    Ok(paths.split_terminator('\0').map(str::to_owned).collect())
+}
+
+pub(super) fn head(root: &Path, branch: &str) -> Result<String> {
+    check_root(root)?;
+    if git(root, &["symbolic-ref", "-q", "HEAD"]).ok().as_deref()
+        != Some(&format!("refs/heads/{branch}"))
+    {
+        return Err(Error::invalid(format!(
+            "请在 {} 切换至目标分支「{branch}」",
+            root.display()
+        )));
+    }
+    let dir = PathBuf::from(git(root, &["rev-parse", "--absolute-git-dir"])?);
+    if [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "index.lock",
+    ]
+    .iter()
+    .any(|name| dir.join(name).exists())
+        || !bytes(
+            root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .is_empty()
+    {
+        return Err(Error::invalid(format!(
+            "{} 有本地修改或进行中的 Git 操作，请处理后再试",
+            root.display()
+        )));
+    }
+    resolve(root, branch)
+}
+
+pub(super) fn ancestor(repo: &Path, old: &str, new: &str) -> Result<()> {
+    if old != new
+        && !command(repo)?
+            .args(["merge-base", "--is-ancestor", old, new])
+            .status()?
+            .success()
+    {
+        return Err(Error::invalid(
+            "分支历史已变化，无法确认原提交，请先核对基线",
+        ));
+    }
+    Ok(())
+}
+
+// Read the working tree into a disposable index. Neither the user's staged
+// changes nor the Agent's index are altered, even on a failed submission.
+pub(super) fn tree(root: &Path) -> Result<String> {
+    let index = std::env::temp_dir().join(format!("devflow-{}.index", Uuid::new_v4()));
+    let run = |args: &[&str]| -> Result<String> {
+        text(output(
+            command(root)?
+                .env("GIT_INDEX_FILE", &index)
+                .args(args)
+                .output()?,
+        )?)
+    };
+    let result = (|| {
+        if !bytes(root, &["ls-files", "-u", "-z"])?.is_empty() {
+            return Err(Error::invalid("隔离目录中存在未解决的合并冲突"));
+        }
+        // Include tracked files force-added despite ignore rules.
+        let staged = git(root, &["write-tree"])?;
+        run(&["read-tree", &staged])?;
+        run(&["add", "-A", "--", "."])?;
+        run(&["write-tree"])
+    })();
+    let _ = fs::remove_file(index);
+    result
+}
+
+pub(super) fn commit(repo: &Path, parent: &str, tree: &str, message: &str) -> Result<String> {
+    if git(repo, &["rev-parse", &format!("{parent}^{{tree}}")])? == tree {
+        return Ok(parent.to_owned());
+    }
+    text(output(
+        command(repo)?
+            .args([
+                "-c",
+                "user.name=DevFlow",
+                "-c",
+                "user.email=devflow@localhost",
+                "commit-tree",
+                tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ])
+            .output()?,
+    )?)
+}
+
+// Use explicit three-way bases. A reverse transition merges the old tree
+// with the current tip using the node's own result as the common ancestor.
+pub(super) fn merge(repo: &Path, tip: &str, base: &str, change: &str) -> Result<String> {
+    if tip == base {
+        return git(repo, &["rev-parse", &format!("{change}^{{tree}}")]);
+    }
+    let result = command(repo)?
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            &format!("--merge-base={base}"),
+            tip,
+            change,
+        ])
+        .output()?;
+    if result.status.code() == Some(1) {
+        let message = String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .skip(1)
+            .take(12)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(Error::invalid(format!(
+            "试集成出现冲突，请在隔离目录中适配后重新提交\n{message}"
+        )));
+    }
+    let tree = text(output(result)?)?;
+    Ok(tree.lines().next().ok_or(Error::Stale)?.to_owned())
+}

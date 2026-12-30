@@ -1,0 +1,4 @@
+interface:
+  display_name: "DevFlow"
+  short_description: "用 devflow swarm it 自动配置项目、编排、并行开发和验收，管理工作流与监听器"
+  default_prompt: "用 $devflow 扫描当前工作目录和 Git 仓库，为匹配的项目组补齐唯一识别的开发平台，汇报绑定结果和待选工程。"

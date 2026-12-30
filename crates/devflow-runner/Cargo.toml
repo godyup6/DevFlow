@@ -1,0 +1,11 @@
+[package]
+name = "devflow-runner"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+devflow-host.workspace = true
+devflow-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

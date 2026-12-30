@@ -1,0 +1,11 @@
+{
+  "name": "devflow-desktop",
+  "version": "0.34.0",
+  "private": true,
+  "scripts": {
+    "dev": "cargo build --locked -p devflow-cli && cd apps/desktop && tauri dev",
+    "build": "node apps/desktop/build.mjs",
+    "check:i18n": "node apps/desktop/check-i18n.mjs"
+  },
+  "devDependencies": { "@tauri-apps/cli": "^2.0.0" }
+}

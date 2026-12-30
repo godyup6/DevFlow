@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/devflow-host", "crates/devflow-core", "crates/devflow-cli", "crates/devflow-runner", "apps/desktop/src-tauri"]
+default-members = ["crates/devflow-core", "crates/devflow-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.34.0"
+edition = "2024"
+
+[workspace.dependencies]
+devflow-host = { path = "crates/devflow-host" }
+devflow-runner = { path = "crates/devflow-runner" }
+devflow-core = { path = "crates/devflow-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+uuid = { version = "1", features = ["v4", "v5"] }
