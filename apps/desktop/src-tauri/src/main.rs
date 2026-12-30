@@ -198,6 +198,33 @@ async fn send_message(
 }
 
 #[tauri::command]
+async fn assistance_grants(
+    db: tauri::State<'_, Database>,
+    group: String,
+    workflow: String,
+) -> Result<Vec<Value>, Failure> {
+    runner_call(&db, move |store| {
+        store.select_group(&group)?;
+        store.assistance_grants(&workflow)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn revoke_assistance_grant(
+    db: tauri::State<'_, Database>,
+    group: String,
+    workflow: String,
+    request_id: String,
+) -> Result<(), Failure> {
+    runner_call(&db, move |store| {
+        store.select_group(&group)?;
+        store.revoke_assistance_grant(&workflow, &request_id)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn decide_assistance(
     app: tauri::AppHandle,
     db: tauri::State<'_, Database>,
@@ -713,15 +740,17 @@ async fn review_run(
     decision: devflow_core::Decision,
     preview: Option<bool>,
     verified_heads: Option<Vec<String>>,
+    commit_message: Option<String>,
 ) -> Result<Value, Failure> {
     let cli = cli_path(&app)?;
     runner_call(&db, move |store| {
-        let receipt = store.review_verified(
+        let receipt = store.review_with_message(
             &request_id,
             &decision,
             None,
             preview.unwrap_or(false),
             &verified_heads.unwrap_or_default(),
+            commit_message.as_deref(),
         );
         devflow_runner::coordination::schedule(store, &cli, false)?;
         let mut result = receipt?;
@@ -929,6 +958,8 @@ fn main() {
             send_message,
             session_requests,
             decide_assistance,
+            assistance_grants,
+            revoke_assistance_grant,
             dismiss_session_preview,
             cancel_session,
             cancel_message,

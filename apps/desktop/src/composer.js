@@ -46,17 +46,26 @@ function clearSentDraft({key,message}){
 }
 
 async function receiveAnswer(turn,result){
-  const {workflow,requestId,revision}=turn.message
+  const {workflow,requestId}=turn.message
   if(result.requestId!==requestId||result.workflow!==workflow||
     turn.delivery&&(result.session?.sessionId!==turn.delivery.threadId||result.session?.provider!==turn.delivery.provider))throw Error(tr('收到的回复与当前请求不符'))
   const {operations,...reply}=result
   turn.reply=reply
   if(operations!=null&&(!Array.isArray(operations)||operations.length)){
     if(!Array.isArray(operations))throw Error(tr('Agent 返回的 operations 需要为数组'))
-    if(result.stale||revision!==storage.revision)throw Error(tr('画布已更新，请根据当前画布重新生成提案'))
+    // The core verifies the saved answer and the canvas the agent saw. Older
+    // replies can have stale=true solely because another workflow changed.
+    const saved=turn.delivery||result.transport==='resume'
+    const revision=storage.revision
+    if(saved)turn.reviewRevision=revision
+    else if(result.stale||turn.message.revision!==revision)throw Error(tr('画布已更新，请根据当前画布重新生成提案'))
     const proposal={requestId,workflow,revision,operations}
     const preview=await services.workflowProposal({proposal,confirmation:null})
-    if(turns.get(workflow)!==turn||revision!==storage.revision)return
+    if(turns.get(workflow)!==turn||saved&&turn.reviewRevision==null)return
+    if(revision!==storage.revision){
+      if(saved)return // The next inbox poll will preview the new revision.
+      throw Error(tr('画布已更新，请根据当前画布重新生成提案'))
+    }
     turn.preview={...preview,proposal}
   }
   clearSentDraft(turn)
@@ -70,7 +79,10 @@ function restoreSessionRequests(items){
     if(!item.endedAt)deliveries.set(requestId,item)
     if(item.kind!=='compose')continue
     let turn=turns.get(workflow)
-    if(!turn?.pending&&turn?.message?.requestId===requestId)continue
+    if(!turn?.pending&&turn?.message?.requestId===requestId){
+      if(turn.receiving||turn.reviewRevision==null||turn.reviewRevision===storage.revision)continue
+      turn=null
+    }
     if(turn?.pending&&(!turn.delivery||turn.message.requestId!==requestId))continue
     if(turn?.delivery?.requestId!==requestId){
       if(item.endedAt&&item.status!=='completed')continue
@@ -165,7 +177,7 @@ function restoreReplies(replies){
 }
 
 function composerBusy(){
-  return [...turns.values()].some(turn=>turn.pending&&!turn.delivery||turn.preview)
+  return [...turns.values()].some(turn=>turn.pending&&!turn.delivery||turn.preview&&turn.reviewRevision==null)
 }
 
 function updatePicker(){
@@ -200,10 +212,12 @@ function resizePrompt(){
   $('quickAdd').disabled=blank
 }
 
-function clearPreview(){
+function clearPreview(dismiss=true){
   const turn=turns.get(active?.id)
   if(turn){
-    if(turn.preview&&(turn.delivery||turn.reply?.transport==='resume')){
+    if(turn.reviewRevision!=null){
+      if(!dismiss)return
+      turn.reviewRevision=null
       services.dismissSessionPreview({requestId:turn.message.requestId}).catch(e=>toast(e.message))
     }
     turn.preview=null
@@ -217,7 +231,7 @@ function showResponse(){
   const turn=turns.get(active.id)||{}
   const {pending,reply,preview}=turn
   const item=pending&&turn.delivery
-  const error=turn.delivery||turn.key===promptKey&&turn.message?.agent===agentPicker.value?turn.error:''
+  const error=turn.delivery||turn.reviewRevision!=null||turn.key===promptKey&&turn.message?.agent===agentPicker.value?turn.error:''
   const canFork=!!error&&turn.forkParent&&turn.forkParent===active.mainAgent?.sessionId
   $('replyBar').hidden=!pending&&!reply&&!error
   const link=$('agentReply')
@@ -239,7 +253,22 @@ function showResponse(){
   $('retryMessage').textContent=canFork?tr('重试原会话'):turn.message?.forkFrom?tr('重新创建分支'):tr('重试')
   $('forkMessage').hidden=!canFork
   $('promptError').textContent=error||statusText(item?.delivery?.error)||(item?.status==='reconcile'?tr('请在原会话核对本次请求的处理进度'):'')
-  $('review').hidden=$('applyPrompt').hidden=$('cancelPreview').hidden=!preview
+  if(error&&turn.reviewRevision!=null){
+    const label=turn.applyFailed?tr('应用失败 · '):tr('已收到提案，预览失败 · ')
+    $('promptError').textContent=label+error
+    const retry=document.createElement('button')
+    retry.type='button'
+    retry.className='link'
+    retry.textContent=tr('重新预览')
+    retry.onclick=()=>{
+      turn.reviewRevision=-1
+      pollSessionRequests()
+    }
+    $('promptError').append(retry)
+  }
+  $('review').hidden=$('applyPrompt').hidden=!preview
+  $('applyPrompt').textContent=preview?.subflows?.length?tr('应用全部'):tr('应用')
+  $('cancelPreview').hidden=!preview&&!(error&&turn.reviewRevision!=null)
   $('previewPrompt').hidden=!!preview||!!pending
   $('quickAdd').hidden=!!preview||!!pending||!!currentNode()||!!multi.size
   $('suggestions').hidden=!!preview||!currentNode()
@@ -507,7 +536,7 @@ $('quickAdd').onclick=()=>{
   const names=description.split(/[,，;；。→、\n]+/).map(t=>t.trim()).filter(Boolean)
   if(!names.length)return promptError(tr('请填写任务名称'))
   if(names.length>12||names.some(s=>s.length>72))return promptError(tr('快速添加支持 12 个任务，每个名称最多 72 字'))
-  const {nodes,edges}=taskChain(active.type,names)
+  const {nodes,edges}=taskChain(flowCategory(active).id==='technical',names)
   addIndependentTasks(nodes,edges,description)
 }
 

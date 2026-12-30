@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
-use super::{Change, Edit, apply_edit};
+use super::{Change, Definition, Edit, apply_edit};
 use crate::{Error, Graph, ProjectConfig, Result, Store};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -14,6 +14,52 @@ pub struct Proposal {
     pub workflow: String,
     pub revision: u64,
     pub operations: Vec<Change>,
+}
+
+impl Graph {
+    /// The editable canvas sent to the agent. Selection and prompt mode are per turn.
+    pub fn composer_canvas(&self, config: &ProjectConfig) -> Value {
+        let planning = self.planning(config);
+        let nodes: Vec<_> = self.nodes.iter().map(|node| {
+            let plans: Vec<_> = node.plans.iter().map(|plan| {
+                let targets: Vec<_> = plan.targets.iter()
+                    .filter_map(|&i| self.platforms.get(i)).collect();
+                json!({
+                    "id":plan.id, "title":plan.title, "description":plan.description,
+                    "diagram":plan.diagram, "hasImage":plan.screenshot.is_some(),
+                    "note":plan.note, "draft":plan.draft, "targets":targets, "base":plan.base
+                })
+            }).collect();
+            json!({
+                "id":node.id, "name":node.name, "agent":node.agent, "checks":node.checks,
+                "goal":node.goal(), "requirements":node.requirements, "materials":node.materials,
+                "acceptance":node.extra.get("acceptance"), "taskNetwork":node.extra.get("taskNetwork"),
+                "targetRoles":node.target_roles, "targetDirectories":node.target_directories,
+                "solution":node.extra.get("solution"), "unconfigured":node.unconfigured,
+                "plans":plans, "live":node.live
+            })
+        }).collect();
+        json!({
+            "id":self.id, "name":self.name, "type":planning.name,
+            "categoryId":planning.id, "splitRule":planning.rule,
+            "nodes":nodes, "edges":self.edges, "platforms":self.platforms, "roles":self.roles
+        })
+    }
+
+    pub(crate) fn matches_composer_canvas(&self, context: &Value, config: &ProjectConfig) -> bool {
+        let mut canvas = self.composer_canvas(config);
+        // Proposals saved before categories only carry the original type label.
+        if context.get("categoryId").is_none() && context.get("splitRule").is_none() {
+            let fields = canvas.as_object_mut().unwrap();
+            fields.remove("categoryId");
+            fields.remove("splitRule");
+        }
+        canvas
+            .as_object()
+            .unwrap()
+            .iter()
+            .all(|(key, value)| context.get(key) == Some(value))
+    }
 }
 
 impl Store {
@@ -101,9 +147,49 @@ impl Store {
         self.write_request(&request_id, request, preview, |tx| {
             let mut result = apply_edit(tx, revision, &request_id, edit, preview, false)?;
             super::report::confirm_impact(&mut result, &request_id, revision, confirmation)?;
+            if !preview {
+                tx.execute(
+                    "UPDATE session_requests SET dismissed=1 WHERE id=? AND kind='compose'",
+                    [&request_id],
+                )?;
+            }
             Ok(result)
         })
     }
+}
+
+// A revision spans every project. Only a saved session reply can be previewed
+// again against its original canvas, and confirmation still pins the new revision.
+pub(super) fn validate_session_proposal(
+    tx: &Transaction,
+    id: &str,
+    graph: &Graph,
+    config: &ProjectConfig,
+    operations: &[Change],
+) -> Result<()> {
+    if !tx
+        .prepare_cached("SELECT 1 FROM session_requests WHERE id=?")?
+        .exists([id])?
+    {
+        return Ok(());
+    }
+    let (context, saved): (String, String) = tx
+        .query_row(
+            "SELECT payload->'$.context',result->'$.operations' FROM pending_session_previews
+             WHERE id=? AND workflow=?",
+            params![id, graph.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::invalid("该提案已失效，请查看最新回复"))?;
+    let saved: Vec<Change> = serde_json::from_str(&saved)?;
+    if serde_json::to_value(saved)? != serde_json::to_value(operations)? {
+        return Err(Error::RequestMismatch);
+    }
+    if !graph.matches_composer_canvas(&serde_json::from_str(&context)?, config) {
+        return Err(Error::invalid("画布已更新，请根据当前画布重新生成提案"));
+    }
+    Ok(())
 }
 
 pub(super) fn apply(
@@ -111,16 +197,24 @@ pub(super) fn apply(
     defaults: &ProjectConfig,
     id: Uuid,
     mut operations: Vec<Change>,
-) -> Result<()> {
+    proposal: bool,
+) -> Result<Vec<(String, Definition)>> {
     if operations.is_empty() || operations.len() > 200 {
         return Err(Error::invalid("单次编排应包含 1 至 200 项操作"));
     }
     let mut keys = HashMap::new();
+    let mut children = Vec::new();
     let operation_id = |index: usize| Uuid::new_v5(&id, index.to_string().as_bytes());
     for (index, operation) in operations.iter_mut().enumerate() {
         let Change::AddNode(input) = operation else {
             continue;
         };
+        // Only user-confirmed proposals can create trees here. Autonomous
+        // replanning continues to use the separate, bounded split operation.
+        if proposal && let Some(child) = input.subflow.take() {
+            child.check_proposal()?;
+            children.push((operation_id(index).to_string(), *child));
+        }
         let Some(key) = input.key.take() else {
             continue;
         };
@@ -152,5 +246,5 @@ pub(super) fn apply(
             .apply(graph, defaults, operation_id(index), &mut json!({}))
             .map_err(|e| Error::invalid(format!("第 {} 项操作：{e}", index + 1)))?;
     }
-    Ok(())
+    Ok(children)
 }

@@ -14,6 +14,10 @@ pub struct Config {
     pub name: Option<String>,
     #[serde(rename = "type")]
     pub kind: Option<String>,
+    #[serde(rename = "categoryId", skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    #[serde(rename = "splitRule", skip_serializing_if = "Option::is_none")]
+    pub split_rule: Option<String>,
     pub mode: Option<String>,
     #[serde(rename = "maxSubflowDepth", skip_serializing_if = "Option::is_none")]
     pub max_subflow_depth: Option<u8>,
@@ -49,7 +53,7 @@ pub struct NodeInput {
     #[serde(default)]
     pub(super) depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    subflow: Option<Box<Definition>>,
+    pub(super) subflow: Option<Box<Definition>>,
     #[serde(default)]
     plans: Vec<PlanInput>,
 }
@@ -127,7 +131,7 @@ fn agent_name(value: &str) -> Result<String> {
 }
 
 impl Config {
-    pub(super) fn apply(self, graph: &mut Graph) -> Result<()> {
+    pub(super) fn apply(self, graph: &mut Graph, defaults: &crate::ProjectConfig) -> Result<()> {
         if let Some(policy) = self.assistance {
             graph.extra.insert("assistance".into(), json!(policy));
         }
@@ -152,12 +156,22 @@ impl Config {
         if let Some(name) = self.name {
             graph.name = required(&name, "工作流名称")?;
         }
-        if let Some(kind) = self.kind {
-            graph.kind = match kind.as_str() {
-                "business" => 0,
-                "technical" => 1,
-                _ => return Err(Error::invalid("type 应为 business 或 technical")),
-            };
+        if self.kind.is_some() && self.category_id.is_some() {
+            return Err(Error::invalid("请只指定 categoryId 或 type 其中一项"));
+        }
+        if let Some(category) = self.category_id.or_else(|| self.kind.clone()) {
+            defaults.check_category(&category)?;
+            if self.kind.is_some() && matches!(category.as_str(), "business" | "technical") {
+                graph.kind = u8::from(category == "technical");
+            }
+            graph.category_id = None;
+            if graph.category_id() != category {
+                graph.category_id = Some(category);
+            }
+        }
+        if let Some(rule) = self.split_rule {
+            let rule = rule.trim();
+            graph.split_rule = (!rule.is_empty()).then(|| rule.to_owned());
         }
         if let Some(mode) = self.mode {
             graph.mode = match mode.as_str() {
@@ -206,7 +220,10 @@ impl Config {
         crate::platform::validate(&graph.platforms, &graph.roles)
     }
 
-    pub(super) fn build(self, id: String) -> Result<Graph> {
+    pub(super) fn build(mut self, id: String, defaults: &crate::ProjectConfig) -> Result<Graph> {
+        if self.kind.is_none() && self.category_id.is_none() {
+            self.category_id = Some(defaults.default_category().to_owned());
+        }
         let mut graph = Graph {
             id,
             parent: None,
@@ -216,7 +233,9 @@ impl Config {
             max_concurrency: None,
             max_per_provider: None,
             name: String::new(),
-            kind: 0,
+            kind: u8::from(self.category_id.as_deref() == Some("technical")),
+            category_id: None,
+            split_rule: None,
             mode: 0,
             platforms: vec![],
             roles: vec![],
@@ -227,7 +246,7 @@ impl Config {
             history: vec![],
             extra: serde_json::Map::from_iter([("arranged".into(), json!(true))]),
         };
-        self.apply(&mut graph)?;
+        self.apply(&mut graph, defaults)?;
         required(&graph.name, "工作流名称")?;
         Ok(graph)
     }
@@ -406,7 +425,7 @@ impl NodeInput {
         }
         if self.subflow.is_some() {
             return Err(Error::invalid(
-                "嵌套 subflow 仅用于创建工作流，请为现有方案单独创建子图",
+                "请在工作流创建或编排提案中添加 subflow，已有方案请单独创建子图",
             ));
         }
         let mut node = Node {
@@ -531,6 +550,28 @@ impl PlanInput {
 }
 
 impl Definition {
+    fn overrides_execution(&self) -> bool {
+        let config = &self.config;
+        config.mode.is_some()
+            || config.enhancement.is_some()
+            || config.assistance.is_some()
+            || config.source_policy.is_some()
+            || config.max_concurrency.is_some()
+            || config.max_per_provider.is_some()
+            || config.max_subflow_depth.is_some()
+            || config.platforms.is_some()
+    }
+
+    pub(super) fn check_proposal(&self) -> Result<()> {
+        if self.overrides_execution() {
+            return Err(Error::invalid("编排中的子工作流需继承父级执行设置和平台"));
+        }
+        for child in self.nodes.iter().filter_map(|node| node.subflow.as_ref()) {
+            child.check_proposal()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_split(&mut self, policy: &serde_json::Value) -> Result<()> {
         if !(1..=10).contains(&self.nodes.len()) {
             return Err(Error::invalid("每次自主拆分限 1 至 10 个节点"));
@@ -539,16 +580,7 @@ impl Definition {
             node.inherit_review(policy);
             node.prepare_children()?;
         }
-        let config = &self.config;
-        if config.mode.is_some()
-            || config.enhancement.is_some()
-            || config.assistance.is_some()
-            || config.source_policy.is_some()
-            || config.max_concurrency.is_some()
-            || config.max_per_provider.is_some()
-            || config.max_subflow_depth.is_some()
-            || config.platforms.is_some()
-        {
+        if self.overrides_execution() {
             return Err(Error::invalid(
                 "自主拆分需继承父级执行模式、代理来源、平台和额度，修改配置请交由用户确认",
             ));
@@ -725,27 +757,39 @@ impl Definition {
             snapshots: vec![],
         });
         maps.push(json!(ids));
-        for (position, mut child) in children {
-            let owner = &project.flows[index].draft;
-            let node = &owner.nodes[position];
-            let initial = node
-                .plans
-                .first()
-                .filter(|p| !p.draft && !p.unconfigured)
-                .ok_or_else(|| Error::invalid("请先补齐挂载子工作流的父任务与初始方案"))?;
-            let link = ParentPlan {
-                workflow: owner.id.clone(),
-                node: node.id.clone(),
-                plan: initial.id.clone(),
-            };
-            link.inherit(project, owner, &mut child)?;
-            let child_id = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("devflow/subflow/{}", link.plan).as_bytes(),
-            );
-            child.append_tree(project, defaults, child_id, Some(link), maps)?;
+        for (position, child) in children {
+            child.attach(project, defaults, index, position, maps)?;
         }
         Ok(index)
+    }
+
+    pub(super) fn attach(
+        mut self,
+        project: &mut Project,
+        defaults: &crate::ProjectConfig,
+        owner_index: usize,
+        position: usize,
+        maps: &mut Vec<Value>,
+    ) -> Result<()> {
+        let owner = &project.flows[owner_index].draft;
+        let node = &owner.nodes[position];
+        let initial = node
+            .plans
+            .first()
+            .filter(|p| !p.draft && !p.unconfigured)
+            .ok_or_else(|| Error::invalid("请先补齐挂载子工作流的父任务与初始方案"))?;
+        let link = ParentPlan {
+            workflow: owner.id.clone(),
+            node: node.id.clone(),
+            plan: initial.id.clone(),
+        };
+        link.inherit(project, owner, &mut self)?;
+        let child_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("devflow/subflow/{}", link.plan).as_bytes(),
+        );
+        self.append_tree(project, defaults, child_id, Some(link), maps)?;
+        Ok(())
     }
 
     fn build(
@@ -760,7 +804,7 @@ impl Definition {
         if *platforms == defaults.platforms {
             self.config.roles.get_or_insert_with(|| defaults.roles());
         }
-        let mut graph = self.config.build(id.to_string())?;
+        let mut graph = self.config.build(id.to_string(), defaults)?;
         let mut ids = BTreeMap::new();
         let mut edges = self.edges;
         for mut input in self.nodes {

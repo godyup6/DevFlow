@@ -50,7 +50,9 @@ async function startStorage() {
     if (typeof panels.hiddenSide === 'boolean') hiddenSide = panels.hiddenSide
     if (typeof panels.hiddenInfo === 'boolean') hiddenInfo = compact() || panels.hiddenInfo
     if (typeof panels.mapPreference === 'boolean') mapPreference = panels.mapPreference
-    if (Array.isArray(panels.collapsed)) collapsed = [0,1].map(i => panels.collapsed[i] === true)
+    collapsed = new Set(panels.collapsedCategories ?? originalCategories
+      .filter((_, i) => panels.collapsed?.[i] === true).map(category => category.id))
+    if (active?.parent && !Array.isArray(panels.expandedWorkflows)) revealWorkflow(active)
     if ([0,1,2].includes(panels.tab)) tab = panels.tab
     if (!agents.includes(projectConfig.defaultAgent)) agents.push(projectConfig.defaultAgent)
     restoreProjectView()
@@ -66,6 +68,7 @@ async function startStorage() {
     await syncRuns()
     storage.ready = true
     render(!storage.restoredView)
+    $('sidebar').querySelector('.nav.active')?.scrollIntoView({block:'nearest'})
     window.addEventListener('focus', pollRuns)
     setInterval(pollRuns, 2000)
     setInterval(pollSessionRequests, 2200)
@@ -125,6 +128,13 @@ function loadState(state) {
     }
   }
   Object.assign(data, project)
+  if (!storage.ready && Array.isArray(project.panels?.expandedWorkflows)) {
+    for (const id of project.panels.expandedWorkflows) expandedWorkflows.add(id)
+  }
+  if (expandedWorkflows.size) {
+    const workflowIds = new Set(project.flows.map(flow => flow.id))
+    for (const id of expandedWorkflows) if (!workflowIds.has(id)) expandedWorkflows.delete(id)
+  }
   restoreSessionRequests(state.sessionRequests||[])
   storage.committed = storage.latest = canvasState(data, null)
 }

@@ -441,7 +441,8 @@ async function openComposerSession(reply){
   }
 }
 
-const defaultAssistance={reviewer:'main',scope:'stage',autoResume:true,remember:false,allowNetwork:false}
+const defaultAssistance={reviewer:'main',scope:'stage',autoResume:true,remember:false,allowNetwork:false,foregroundNetwork:[]}
+const networkPurposes=localizedLabels({local:'本机通信',dependencies:'依赖下载',external:'外网访问',upload:'上传发布'})
 const assistanceScopes=localizedLabels({background:'仅后台重试',action:'单项操作',stage:'当前阶段',task:'允许接管开发任务'})
 function effectiveAssistance(flow){
   let current=flow
@@ -482,12 +483,50 @@ function assistanceFields(saved,inherited=false){
     <div class="col" id="assist-options">
       ${toggle('autoResume',tr('前台提交成功后自动恢复后台'))}
       ${toggle('remember',tr('本次领取期间记住相同命令、目录和能力的前台批准'))}
-      ${toggle('allowNetwork',tr('允许总 Agent 批准隔离 Codex 任务单次联网'))}
+      <details id="assist-network-options">
+        <summary>${tr('联网审批')}</summary>
+        <div class="col">
+          <small>${tr('允许总 Agent 审批以下前台用途。实际访问由宿主控制，上传发布需逐次确认。')}</small>
+          <div class="row">${['local','dependencies','external'].map(key=>
+            `<label class="check"><input type="checkbox" name="assist-purpose" value="${key}" ${policy.foregroundNetwork.includes(key)?'checked':''}>${networkPurposes[key]}</label>`).join('')}</div>
+          ${toggle('allowNetwork',tr('允许总 Agent 批准隔离 Codex 任务单次联网'))}
+          <small>${tr('后台联网覆盖下一次完整进程。本机通信和依赖下载等限定用途通过前台协助处理。')}</small>
+        </div>
+      </details>
       <label class="check"><input type="checkbox" name="assist-verifier" ${policy.verificationSession?'checked':''}>${tr('指定独立验收协助会话')}</label>
       ${verifierFields(policy.verificationSession)}
       <p class="note">${tr('由本工作流或上级绑定的桌面总会话处理。前台执行遵循宿主审批，节点禁网设置优先。')}</p>
     </div>
+    <div class="col" id="assist-grants" hidden></div>
   </section>`
+}
+async function showWorkflowGrants(workflow){
+  const panel=$('assist-grants')
+  if(!panel||!services.assistanceGrants)return
+  const group=data.groupId
+  try{
+    const grants=await services.assistanceGrants({group,workflow})
+    if(!panel.isConnected||group!==data.groupId)return
+    panel.hidden=!grants.length
+    panel.innerHTML=`<strong>${tr('已记住的工作流授权')}</strong>`+grants.map(grant=>
+      `<div class="col box">
+        <div class="between"><strong>${escapeHTML([targetName(grant.platform),grant.operation,networkPurposes[grant.networkScope]].filter(Boolean).join(' · '))}</strong>
+        <button class="link danger" type="button" data-revoke="${escapeHTML(grant.requestId)}">${tr('撤销授权')}</button></div>
+        <small>${escapeHTML(grant.directory)}</small><code>${escapeHTML(JSON.stringify(grant.command))}</code>
+        <small>${escapeHTML(grant.capabilities.join(' · '))} · ${escapeHTML(grant.note)}</small>
+      </div>`).join('')
+    for(const button of panel.querySelectorAll('button[data-revoke]')){
+      button.onclick=async()=>{
+        button.disabled=true
+        try{
+          await services.revokeAssistanceGrant({group,workflow,requestId:button.dataset.revoke})
+          if(!panel.isConnected)return
+          await showWorkflowGrants(workflow)
+          toast(tr('工作流授权已撤销'))
+        }catch(error){button.disabled=false;fail(error.message||String(error))}
+      }
+    }
+  }catch(error){if(panel.isConnected)fail(error.message||String(error))}
 }
 function wireAssistanceFields(){
   const fields=modal.querySelector('form').elements
@@ -498,6 +537,8 @@ function wireAssistanceFields(){
     fields['assist-autoResume'].disabled=scope.value==='background'
     fields['assist-remember'].disabled=!['stage','action'].includes(scope.value)
     fields['assist-allowNetwork'].disabled=reviewer!=='main'
+    $('assist-network-options').hidden=reviewer!=='main'
+    for(const purpose of modal.querySelectorAll('[name="assist-purpose"]'))purpose.disabled=scope.value==='background'
     fields['assist-verifier'].disabled=scope.disabled||scope.value==='background'
     $('assist-settings').querySelector('.verify-session').hidden=!fields['assist-verifier'].checked||fields['assist-verifier'].disabled
   }
@@ -511,6 +552,7 @@ function readAssistance(form,prior=defaultAssistance){
   const policy={...prior,reviewer,scope}
   if(reviewer==='main')policy.allowNetwork=form.has('assist-allowNetwork')
   if(scope==='background')return policy
+  if(reviewer==='main')policy.foregroundNetwork=form.getAll('assist-purpose')
   policy.autoResume=form.has('assist-autoResume')
   if(scope!=='task')policy.remember=form.has('assist-remember')
   if(form.has('assist-verifier')){

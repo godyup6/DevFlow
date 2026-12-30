@@ -39,7 +39,7 @@ pub struct Options {
     /// 根工作流允许的子工作流深度，默认 3
     #[arg(long)]
     max_subflow_depth: Option<u8>,
-    /// 权限协助策略 JSON，字段 reviewer、scope、autoResume、remember、allowNetwork
+    /// 权限协助策略 JSON，字段 reviewer、scope、autoResume、remember、allowNetwork、foregroundNetwork
     #[arg(long, value_parser = parse_assistance)]
     assistance: Option<devflow_core::AssistancePolicy>,
     /// 增强模式，独立于手动、半自动和自动
@@ -54,8 +54,15 @@ pub struct Options {
     /// Swarm 同一提供商并发，0 恢复项目组默认值
     #[arg(long)]
     max_per_provider: Option<u8>,
-    #[arg(long="type",value_parser=["business","technical"])]
+    /// 兼容原有工作流类型 business、technical
+    #[arg(long = "type", value_parser = ["business", "technical"], conflicts_with = "category")]
     kind: Option<String>,
+    /// 工作流组别 ID，见 project get 的 workflowCategories
+    #[arg(long)]
+    category: Option<String>,
+    /// 单独设置任务划分规则，空字符串恢复沿用组别规则
+    #[arg(long)]
+    split_rule: Option<String>,
     #[arg(long,value_parser=["manual","semi","auto"])]
     mode: Option<String>,
     /// 按顺序指定开发目标 ID，例如 web,api,ios
@@ -84,6 +91,8 @@ impl Options {
             max_concurrency: self.max_concurrency,
             max_per_provider: self.max_per_provider,
             kind: self.kind,
+            category_id: self.category,
+            split_rule: self.split_rule,
             mode: self.mode,
             platforms: self.platforms,
             roles: self.roles.map(|values| {
@@ -198,7 +207,7 @@ pub enum WorkflowEdits {
         #[command(subcommand)]
         command: WorkflowAgent,
     },
-    /// 创建空白工作流。需要 --name，默认业务需求、手动模式，开发目标继承项目组
+    /// 创建空白工作流。需要 --name，默认使用首个组别、手动模式和项目组开发目标
     Create {
         #[command(flatten)]
         binding: CreationSession,

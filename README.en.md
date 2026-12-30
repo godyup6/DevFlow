@@ -8,7 +8,7 @@ DevFlow is a local desktop app for software development across repositories and 
 
 | Area | Capabilities |
 | --- | --- |
-| Planning | Organize product work by deliverable and technical work by architecture or module. Drag tasks into place, preview natural language edits and create subflows. |
+| Planning | Set task breakdown rules for custom workflow categories and override them per workflow. Drag tasks into place, preview natural language edits and create subflows. |
 | Development targets | Link multiple folders or Git repositories to a project group. Choose Develop, Reference only, or Skip for each target and adjust these settings for individual tasks. |
 | Execution | Run any ready task, choose manual, semi-automatic or automatic scheduling, or dispatch parallel work with Swarm. |
 | Plans | Compare active, candidate and historical plans by target. Review revisions, source links, snapshots, diagrams and acceptance results. |

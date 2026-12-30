@@ -58,8 +58,42 @@ function hideProposal(){
   applyView()
 }
 
+function subflowChanges(graph){
+  const changes=[]
+  for(const {plans,live,...node} of graph.nodes){
+    changes.push({action:'add',entity:'node',node:node.id,after:node})
+    for(const plan of plans){
+      changes.push({action:'add',entity:'plan',node:node.id,plan:plan.id,after:plan})
+    }
+  }
+  for(const [from,to] of graph.edges)changes.push({action:'add',entity:'edge',from,to})
+  return changes
+}
+
+function proposalNavigation(result,graph,showRemoved){
+  const {subflows}=result
+  if(!subflows?.length)return ''
+  const total=subflows.reduce((sum,child)=>sum+child.nodes.length,0)
+  const choices=[result.graph,...subflows].map(flow=>{
+    const title=flow===result.graph?tr('主画布'):flow.name
+    return `<option value="${escapeHTML(flow.id)}" ${flow===graph?'selected':''}>${escapeHTML(title)} · ${flow.nodes.length}</option>`
+  })
+  const removals=graph===result.graph&&result.changes.some(change=>change.action==='remove')
+  return `<div class="proposal-nav">
+    <select id="proposalFlow" aria-label="${tr('切换预览画布')}">${choices.join('')}</select>
+    <span>${tr('{0} 个子工作流 · {1} 项子任务',subflows.length,total)}</span>
+    ${removals?`<label><input id="proposalRemoved" type="checkbox" ${showRemoved?'checked':''}>${tr('显示移除项')}</label>`:''}
+  </div>`
+}
+
 function showProposal(result){
-  const {changes,graph,validation}=result
+  const subflows=result.subflows||[]
+  const flowId=$('proposalFlow')?.value
+  const graph=subflows.find(child=>child.id===flowId)||result.graph
+  const root=graph===result.graph
+  const changes=root?result.changes:subflowChanges(graph)
+  const showRemoved=root&&(!subflows.length||!!$('proposalRemoved')?.checked)
+  const {validation}=graph===result.graph?result:graph
   const missing=validation.unconfigured.length+validation.unconfiguredPlans.length
   const counts=Object.keys(changeLabels).map(action=>{
     const total=changes.filter(change=>change.action===action).length
@@ -68,13 +102,23 @@ function showProposal(result){
   const impact=[
     missing?tr('待配置 ')+missing:'',
     validation.blocked.length?tr('阻塞下游 ')+validation.blocked.length:'',
+    ...(validation.incompleteSubflows||[]).map(child=>tr('待配置 ')+child.name),
     ...taskImpact(result),
     ...validation.issues.map(issue=>issue.reason)
   ].filter(Boolean)
-  $('review').innerHTML=`<h3>${tr('变更预览')}　${counts}</h3><div class="change-list">
+  $('review').innerHTML=`<h3>${tr('变更预览')}　${counts}</h3>
+    ${proposalNavigation(result,graph,showRemoved)}
+    <div class="change-list">
     ${impact.length?`<div class="danger">${escapeHTML(impact.join(' · '))}</div>`:''}
     ${changes.map(change=>`<div class="diff-${change.action}">${escapeHTML(describeChange(change,graph))}</div>`).join('')}
   </div>`
+  for(const control of $('review').querySelectorAll('.proposal-nav select, .proposal-nav input')){
+    control.onchange=()=>{
+      showProposal(result)
+      $(control.id)?.focus({preventScroll:true})
+      fit()
+    }
+  }
   const entries=$('review').querySelectorAll('.change-list > [class^=diff-]')
   changes.forEach((change,index)=>{
     const diagram=change.after?.diagram
@@ -87,12 +131,18 @@ function showProposal(result){
     entries[index].append(link)
   })
   const proposed=new Set(graph.nodes.map(n=>n.id))
-  const deleted=active.nodes.filter(n=>!proposed.has(n.id))
+  const deleted=showRemoved?active.nodes.filter(n=>!proposed.has(n.id)):[]
   const nodes=[...graph.nodes,...deleted].map(n=>({...n}))
-  const removed=changes.filter(c=>c.entity==='edge'&&c.action==='remove').map(c=>[c.from,c.to])
+  const removed=showRemoved?changes.filter(c=>c.entity==='edge'&&c.action==='remove').map(c=>[c.from,c.to]):[]
   const edges=[...graph.edges,...removed]
   // A reversed dependency would form a cycle if we also ranked the old edge.
-  layout({nodes,edges:levels({nodes,edges})?edges:graph.edges})
+  if(!root&&!edges.length){
+    const columns=Math.ceil(Math.sqrt(nodes.length))
+    nodes.forEach((node,index)=>{
+      node.x=index%columns*(width+columnGap)
+      node.y=Math.floor(index/columns)*rowPitch
+    })
+  }else layout({nodes,edges:levels({nodes,edges})?edges:graph.edges})
   const boxes=new Map()
   const cards=nodes.map(node=>{
     const edits=changes.filter(c=>c.node===node.id)
@@ -100,8 +150,10 @@ function showProposal(result){
     const action=change?.action
     const title=node.name||tr('未命名任务')
     const plan=edits.find(c=>c.entity==='plan')
-    const detail=plan?(plan.after||plan.before).description:node.plans[0]?.description||node.solution
-    const label=action?tr('{0}{1}',changeLabels[action],change.entity==='plan'?tr('方案'):tr('任务')):''
+    const candidate=plan?.after||plan?.before
+    const detail=candidate?[candidate.title,candidate.description].filter(Boolean).join(' · '):node.plans[0]?.description||node.solution
+    const child=subflows.find(flow=>flow.parent.workflow===graph.id&&flow.parent.node===node.id)
+    const label=child?tr('{0} 项子任务',child.nodes.length):action?tr('{0}{1}',changeLabels[action],change.entity==='plan'?tr('方案'):tr('任务')):''
     boxes.set(node.id,{x:node.x,y:node.y,w:width,h:136,above:0,below:0,tail:0})
     return `<article class="proposal-card diff-${action||'same'}" style="left:${node.x}px;top:${node.y}px;width:${width}px">
       <div class="between">${badge(node)}<strong>${label}</strong></div>
@@ -130,19 +182,43 @@ function applyProposal(){
   return locked(async()=>{
     try{
       const result=await services.workflowProposal({proposal,confirmation})
-      if(!await refreshProject(result,true))return
+      const hierarchy=!!result.subflows?.length
+      turn.reviewRevision=null
+      if(hierarchy){
+        // Canvas undo holds a single graph. Restore this tree from its snapshot.
+        clearPreview(false)
+        undoStack=[]
+        redoStack=[]
+      }
+      if(!await refreshProject(result,!hierarchy))return
       const added=result.changes.find(c=>c.entity==='node'&&c.action==='add')
-      if(added||!currentNode()){
+      const candidate=result.changes.find(c=>c.entity==='plan'&&c.action==='add')
+      const node=candidate&&getNode(candidate.node)
+      const index=node?.plans.findIndex(plan=>plan.id===candidate.plan)
+      if(!added&&index>=0){
+        selected=node.id
+        focused=index
+        multi.clear()
+        tab=0
+        if(!visiblePlans(node).some(entry=>entry.index===index))platform=-1
+        expandedPlans.add(node.id)
+      }else if(added||!currentNode()){
         selected=added?.node??null
         focused=-1
         multi.clear()
       }
       if(result.changes.some(c=>c.entity==='edge'||(c.entity==='node'&&c.action==='add')))layout(active)
       render(true)
-      toast(tr('已应用编排，可整体撤销'))
+      if(!added&&index>=0)revealPlan(node.id,true)
+      toast(hierarchy?tr('已应用编排，可从工作流快照恢复'):tr('已应用编排，可整体撤销'))
     }catch(error){
       turn.error=error.message||String(error)
       turn.preview=null
+      if(turn.reviewRevision!=null){
+        // Keep the error visible until the user retries or the revision changes.
+        turn.reviewRevision=storage.revision
+        turn.applyFailed=true
+      }
       hideProposal()
       syncComposer()
     }

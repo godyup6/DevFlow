@@ -456,6 +456,119 @@ fn proposals_are_atomic_repeatable_and_guarded_by_preview() {
 }
 
 #[test]
+fn nested_proposal_previews_and_confirms_the_same_tree() {
+    use devflow_core::author::Edit;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::open(&dir.path().join("devflow.db")).unwrap();
+    let mut project = fixture();
+    let mut other = project["flows"][0].clone();
+    other["id"] = json!("other");
+    other["name"] = json!("其他");
+    other["snapshots"] = json!([]);
+    project["flows"].as_array_mut().unwrap().push(other);
+    db.import(&project.to_string()).unwrap();
+    let before = db.read().unwrap().project;
+    let mut tasks: Vec<_> = (0..16)
+        .map(|i| {
+            json!({"key":format!("page{i}"), "name":format!("页面{i}"),
+            "solution":"实施", "checks":["验收"]})
+        })
+        .collect();
+    tasks[1]["dependsOn"] = json!(["page0"]);
+    tasks[1]["subflow"] =
+        json!({"nodes":[{"key":"page0","name":"检查","solution":"检查详情","checks":["记录"]}]});
+    let input = json!({"workflow":"flow","requestId":"nested","revision":1,
+    "operations":[
+        {"AddNode":{"key":"parent","name":"汇总","solution":"集成","checks":["整体验收"],
+            "subflow":{"name":"页面集","nodes":tasks}}},
+        {"Connect":["parent","blocked"]},{"DeleteNode":"blank"}
+    ]});
+    let request = || serde_json::from_value(input.clone()).unwrap();
+    let preview = db.proposal(request(), None).unwrap();
+    assert_eq!(preview["subflows"].as_array().unwrap().len(), 2);
+    let child = &preview["subflows"][0];
+    assert_eq!(child["nodes"].as_array().unwrap().len(), 16);
+    assert_eq!(child["parent"]["node"], preview["graph"]["nodes"][2]["id"]);
+    assert_eq!(
+        child["parent"]["plan"],
+        preview["graph"]["nodes"][2]["plans"][0]["id"]
+    );
+    assert_eq!(
+        child["edges"],
+        json!([[child["nodes"][0]["id"], child["nodes"][1]["id"]]])
+    );
+    assert_eq!(preview["subflows"][1]["parent"]["workflow"], child["id"]);
+    assert_eq!(child["nodes"][0]["plans"][0]["description"], "实施");
+    // WebKit serializes an integral JS number as 0, even if Rust sent 0.0.
+    let mut confirmation = preview["confirmation"].clone();
+    fn webview_numbers(value: &mut Value) {
+        match value {
+            Value::Array(items) => items.iter_mut().for_each(webview_numbers),
+            Value::Object(fields) => fields.values_mut().for_each(webview_numbers),
+            Value::Number(number) if number.is_f64() => {
+                let n = number.as_f64().unwrap();
+                if n.fract() == 0.0 {
+                    *value = json!(n as i64);
+                }
+            }
+            _ => {}
+        }
+    }
+    webview_numbers(&mut confirmation);
+    let confirmation = Some(confirmation);
+    let mut changed = input.clone();
+    changed["operations"][0]["AddNode"]["subflow"]["nodes"][1]["checks"] = json!(["替换"]);
+    assert!(
+        db.proposal(
+            serde_json::from_value(changed).unwrap(),
+            confirmation.clone()
+        )
+        .is_err()
+    );
+    for invalid in [
+        json!({"dependsOn":["parent"]}),
+        json!({"subflow":{"mode":"auto","nodes":[]}}),
+    ] {
+        let mut changed = input.clone();
+        changed["operations"][0]["AddNode"]["subflow"]["nodes"][1]
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        assert!(
+            db.proposal(serde_json::from_value(changed).unwrap(), None)
+                .is_err()
+        );
+    }
+    assert_eq!(db.read().unwrap().project, before);
+    let result = db.proposal(request(), confirmation.clone()).unwrap();
+    assert_eq!(result["subflows"], preview["subflows"]);
+    assert_eq!(db.proposal(request(), confirmation).unwrap(), result);
+    let after = db.read().unwrap().project;
+    assert_eq!(after.flows.len(), 4);
+    assert_eq!(after.flows[1], before.flows[1]);
+    let backup = &after.flows[0].snapshots[0];
+    assert_eq!(backup.body, before.flows[0].draft);
+    db.edit(
+        2,
+        "restore-nested",
+        Edit::RestoreSnapshot {
+            workflow: "flow".into(),
+            snapshot: backup.id.clone(),
+        },
+        false,
+    )
+    .unwrap();
+    let restored = db.read().unwrap().project;
+    assert_eq!(restored.flows[0].draft.nodes, before.flows[0].draft.nodes);
+    assert!(
+        restored.flows[2..]
+            .iter()
+            .all(|flow| flow.draft.archived_at.is_some())
+    );
+}
+
+#[test]
 fn replies_and_binding_are_independent_of_graph_snapshots() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("devflow.db");

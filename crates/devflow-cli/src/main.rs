@@ -150,7 +150,7 @@ enum WorkflowCommand {
         instance: Option<String>,
     },
     #[command(flatten)]
-    Edit(author::WorkflowEdits),
+    Edit(Box<author::WorkflowEdits>),
     /// 查看各开发平台的节点状态、进度、阻塞原因和就绪列表
     Status {
         #[arg(long, alias = "workflow")]
@@ -385,6 +385,9 @@ struct Review {
     /// 验收依据或退回原因，最多 1000 字符
     #[arg(long, default_value = "")]
     note: String,
+    /// 通过 Git 验收时覆盖正式提交说明，最多 4096 字符
+    #[arg(long, requires = "accept")]
+    commit_message: Option<String>,
     /// 记录在执行历史中的验收人或 Agent 名称
     #[arg(long, default_value = "CLI")]
     reviewer: String,
@@ -406,12 +409,13 @@ impl Review {
             accept: self.accept,
             note: self.note,
         };
-        let receipt = store.review_verified(
+        let receipt = store.review_with_message(
             &self.request_id,
             &decision,
             Some(&self.reviewer),
             self.dry_run,
             &self.verified_head,
+            self.commit_message.as_deref(),
         );
         if receipt.is_err() {
             devflow_runner::coordination::schedule(store, &std::env::current_exe()?, false)?;
@@ -885,6 +889,7 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
                     .map(|f| {
                         let mut entry = json!({
                             "id":f.id,"name":f.name,"type":f.kind,"nodes":f.nodes.len(),
+                            "categoryId":f.category_id(),
                             "published":f.published,"archivedAt":f.archived_at,"enhancement":f.enhancement
                         });
                         if let Some(parent) = &f.parent {
@@ -903,7 +908,8 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
                     .iter()
                     .find(|f| f.draft.id == id)
                     .ok_or_else(|| Error::Missing("工作流不存在".into()))?;
-                json!({"revision":state.revision,"projectId":state.project.group_id,"workflow":flow,"images":state.project.images})
+                json!({"revision":state.revision,"projectId":state.project.group_id,"workflow":flow,
+                    "planning":flow.draft.planning(&state.config),"images":state.project.images})
             }
             WorkflowCommand::Latest { id, version } => store.release(&id, version)?,
             WorkflowCommand::Versions { id } => json!(store.versions(&id)?),

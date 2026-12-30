@@ -137,6 +137,12 @@ impl Store {
             prompt.push_str(agent_text(
                 "父任务负责集成验收，核对 subflow.tasks 中已验收的子任务结果后汇总。",
             ));
+        } else if row["phase"] == "develop"
+            && row["instanceId"].is_string()
+            && row["input"]["source"] == "draft"
+            && row["input"]["autoAdvance"] == true
+        {
+            prompt.push_str(agent_text("若拆分或调整子工作流，建议用 dependsOn 将各分支末项接到同一个汇总验收任务，复用已有收尾任务。逐项提交验收证据，向父任务统一汇报结果与风险，阻塞及时上报。"));
         }
         if row["phase"] == "verify" {
             prompt.push_str(agent_text(
@@ -240,6 +246,8 @@ impl Store {
             params![run,row["attempt"].as_str(),row["retryOf"].as_str(),input["resumeWorkspace"].as_str()],
             |r|r.get(0)).optional()?;
         let inbox = super::collaboration::run_inbox(&tx, run, &row)?;
+        let planning =
+            crate::categories::run_planning(&tx, row["workflow"].as_str().ok_or(Error::Stale)?)?;
         tx.commit()?;
         let directories: Vec<_> = directories(&row).collect();
         let mut result = json!({
@@ -258,6 +266,7 @@ impl Store {
             "handoff":row["handoff"],"blockReason":row["blockReason"],"progress":row["progress"],
             "codeLinks":row["codeLinks"],"result":row["result"],"review":row["review"],"sessions":row["sessions"],"prompt":self.session_prompt(&row)
         });
+        result["planning"] = json!(planning);
         if let Some(attempt) = row["attempt"].as_str() {
             let raw:Option<String>=self.0.query_row(
                 "SELECT CASE kind WHEN 'environment' THEN detail ELSE detail->'$.environment' END

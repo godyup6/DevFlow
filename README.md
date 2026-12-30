@@ -8,7 +8,7 @@ DevFlow 是一款面向多端代码开发的本地工作流桌面应用。你可
 
 | 场景 | 操作 |
 | --- | --- |
-| 需求编排 | 业务需求按可验收方案拆分，技术需求按架构层和模块依赖拆分。支持拖拽、自然语言编排预览和子工作流。 |
+| 需求编排 | 可自定义工作流组别和任务划分规则，单条工作流可覆盖组别规则。支持拖拽、自然语言编排预览和子工作流。 |
 | 多端开发 | 一个项目组可关联多个目录或 Git 仓库。可为每个目标选择「开发」「仅参考」或「跳过」，也可在任务节点上单独调整。 |
 | 任务执行 | 支持手动、半自动和全自动模式，可单独运行就绪节点，也可启用 Swarm 并行执行。 |
 | 方案追踪 | 按平台管理现行、候选和历史方案，查看内容修订、关键代码、文件快照与验收记录。 |
@@ -77,6 +77,7 @@ workflow_id="替换为工作流 ID"
 外部 Agent 写入前先通过 `workflow list` 获取最新的 `revision`。编排可用 `--dry-run` 预览，同一次预览、提交和重试共用一个 `--request-id`。遇到修订冲突时，重新读取草稿并核对变更。
 
 - [项目组和开发平台配置](skills/devflow/references/projects.md)
+- [一键配置组别与任务划分规则](skills/devflow/references/categories.md)
 - [编排命令与 JSON 示例](skills/devflow/references/authoring.md)
 - [任务执行与交接](skills/devflow/references/execution.md)
 - [Swarm 并行开发](skills/devflow/references/swarm.md)

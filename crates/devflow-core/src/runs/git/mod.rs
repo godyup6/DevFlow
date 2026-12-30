@@ -110,7 +110,7 @@ impl Checkout {
     fn capture(&self, run: &str) -> Result<String> {
         self.validate()?;
         let tree = repo::tree(&self.root)?;
-        repo::commit(
+        repo::snapshot(
             &self.root,
             &self.base,
             &tree,

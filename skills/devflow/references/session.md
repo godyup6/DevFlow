@@ -24,9 +24,15 @@
 ```
 
 1. 核对当前会话、`runId`、阶段、有效期 `payload.deadline`、工作区、目标和检查点。将 `payload.permission` 视为待核实的申请，独立检查操作、参数、依赖与脚本内容。核实目录属于本次工作区的开发或公共工程。禁止直接拼接运行申请中的字符串，禁止泄露凭据、绕过宿主审批、操作原仓库或更改全局沙箱。节点 `networkDenied` 时遵守禁网要求。
-2. 审批依据为用户已有授权及 `payload.policy`。当 `decision.action=approve` 时直接进入领取步骤。涉及授权范围外的操作或拿不准时用 `permission escalate`，等待 DevFlow 桌面用户裁定。可明确拒绝。用 `--background` 按原授权重试，或在 `policy.allowNetwork` 和 `canNetwork` 均为真且确需联网时用 `--network`，该授权覆盖恢复后的单个隔离 Codex 进程。两种后台重试由 Runner 负责。
+2. 审批依据为用户已有授权及 `payload.policy`。当 `decision.action=approve` 时直接进入领取步骤。涉及授权范围外的操作或拿不准时用 `permission escalate`，在 macOS 原总会话用 `permission confirm` 调起系统确认框，也可在 DevFlow 桌面裁定。可明确拒绝。用 `--background` 按原授权重试，或在 `policy.allowNetwork` 和 `canNetwork` 均为真且确需联网时用 `--network`，该授权覆盖恢复后的单个隔离 Codex 进程。两种后台重试由 Runner 负责。
 3. `scope=background` 仅允许后台重试。选择前台协助时，`action` 限本次申请的一项操作，`stage` 限当前受阻阶段及所需准备和清理，`task` 还允许对 `canTakeover=true` 的开发任务整项接管。只有本会话首次 `task assist-claim` 成功，返回 `assisting` 后才能执行。按宿主实际权限审批，只在 `permission.workingDirectory` 对应的隔离目录内操作，尊重仅参考目录。每次写入和长操作前核对状态、截止时间与租约。取消、失效、结果不明时立即停下核对。独立验收阶段禁止改源码，参与过开发的会话不得承担独立验收。
 4. 停止临时服务，完成或失败都使用 `task assist-submit` 返回真实证据，包含 `status`、`summary` 和非空 `evidence`。有改动时附上 `files`。明确报告产物位置、失败原因和剩余事项。签收、批准、领取和证据回传是不同步骤。出现 `paused` 时等待用户恢复。后台由 Runner 续租与续作，手工任务由原执行者续租和继续。
+
+前台联网按 `permission.networkScope` 核对。仅在用户授权覆盖且 `policy.foregroundNetwork` 包含该用途时，总会话才可批准。用途包括 `local` 本机通信、`dependencies` 依赖下载、`external` 外网访问。未分类联网和 `upload` 上传发布需用户逐次确认。限定用途在前台按宿主权限完成。后台 `--network` 会开放下一次完整进程，须单独核对其授权。
+
+转交用户后，在已签收的原总会话执行 `permission confirm --request-id "$request" --decision foreground`。选项还包括 `remember`（仅用户希望后续复用且 `canRemember` 为真时）、`background`、`network` 和 `reject`。确认框默认暂缓。核对返回状态，`approved` 后领取，`user` 时等候，已转交独立会话则停止。系统授权另按宿主提示操作。用 `permission grants --workflow "$workflow"` 查看授权，用户可在工作流设置撤销。
+
+前台已领取后，遇到新的受阻操作先暂停，使用 `permission extend --request-id "$request" --input -` 提交完整的 [permission 对象](execution.md#权限协助申请)。填写实际命令、用途、已完成事项、受阻证据和剩余步骤，沿用原工作目录。单项操作须沿用原命令。同一申请最多追加两次，总时限从首个申请起算。依赖安装遇到离线缓存缺失或 HTTPS 被阻止，优先申请 `dependencies`，核实实际下载所需的参数。提交失败证据后系统也可能追加。若返回新 ID 或原请求为 `superseded`，停止旧请求的所有操作，查新 ID 并按新通知签收审批。出现重复回执先查状态。
 
 按情况选择下列命令。
 
@@ -39,7 +45,7 @@
 
 前台代执行按顺序批准、核对接收方、领取、实际操作、提交。审批后再次核对 `provider`、`hostScope`、`threadId`。当请求转交独立验收会话时，总会话停在审批步骤。原请求 ID 继续使用，接收方需重新 `session claim`，如已有 `payload.decision.action=approve` 则直接领取。仅当本会话首次领取并返回 `assisting` 才开始执行。重复领取返回 `replayed=true` 时先对账。
 
-领取后有效期为 30 分钟，长操作每 10 分钟执行一次 `task assist-heartbeat`，每次以返回的 `payload.deadline` 为准，最晚至申请创建后 4 小时。提交时 `executedCommand` 使用真实参数数组，`scope=action` 要求与获批命令逐项相同。按实填写执行目录 `workingDirectory`、联网情况 `networkUsed` 及证据。示例为 `{"status":"completed","summary":"离线预览检查通过","executedCommand":["node","scripts/test.mjs"],"workingDirectory":"/本次隔离工作区/web","networkUsed":false,"evidence":[{"command":"node scripts/test.mjs","exitCode":0}]}`。
+领取后有效期为 30 分钟，长操作每 10 分钟执行一次 `task assist-heartbeat`，每次以返回的 `payload.deadline` 为准，最晚至申请创建后 4 小时。提交时 `executedCommand` 使用真实参数数组，单项操作、`workflowGrant` 或 `decision.grantId` 存在时要求与获批命令逐项相同。按实填写执行目录 `workingDirectory`、联网情况 `networkUsed` 及证据。示例为 `{"status":"completed","summary":"离线预览检查通过","executedCommand":["node","scripts/test.mjs"],"workingDirectory":"/本次隔离工作区/web","networkUsed":false,"evidence":[{"command":"node scripts/test.mjs","exitCode":0}]}`。
 
 ```sh
 "$df" --db "$db" --project "$group" permission approve --request-id "$request" --note "$reason"
@@ -74,10 +80,14 @@
 
 接收后可用 `session progress --request-id "$request"` 标记执行中。仅允许查询该请求与回传结果。保持原会话设置。本轮禁止操作工程、直接编辑画布、启动运行、代替用户批准或处理本批次以外的消息。
 
-- `compose` 按 `payload.protocol`、`payload.context` 和 `payload.text` 回复。只用当前画布的真实节点和方案 ID。对话返回 `{"reply":"答复"}`，改图返回 `{"reply":"修改摘要","operations":[...]}`。DevFlow 在原修订上预览，用户确认后才应用。
+- `compose` 按 `payload.protocol`、`payload.context` 和 `payload.text` 回复。划分任务和依赖时遵循 `payload.context.splitRule`，用户本次明确要求优先。只用当前画布的真实节点和方案 ID。对话返回 `{"reply":"答复"}`，改图返回 `{"reply":"修改摘要","operations":[...]}`。DevFlow 核对原工作流画布后按当前修订生成预览，用户确认后才应用。切换项目组或编辑其他工作流后仍可恢复待确认的预览。
 - `coordinate` 依据 `payload.context.messages` 中的本批次消息和 `status` 汇总结论。仅对已解决的 decision、conflict 引用实际消息 ID。其余事项留给用户或后续处理。格式为 `{"summary":"处理摘要","replies":[{"id":"消息 ID","text":"处理意见"}]}`。由 DevFlow 统一提交批次确认和决策答复，本轮无需另行执行 agent ack 或 swarm host。
 
-通过标准输入发出单个 JSON 对象或 `--input` 指向已有 JSON。读取返回的确认。传输中断先查状态，相同回执可按原 ID 重试。
+新增父任务时，`AddNode.subflow` 可包含 `name`、`nodes` 和 `edges`。各子任务使用本图唯一的 `key`，依赖只引用同图的 key。父任务须提供初始实现和验收项。子工作流继承执行设置和平台。重组已有任务时，逐项核对方案、验收条件、开发对象和外部连线，说明删除重建的任务及其历史影响。
+
+生成子图或整体重排 `payload.context.isSubflow=true` 的画布时，建议按[收尾规范](authoring.md#子工作流收尾规范)把各分支末项接到同一个「汇总验收与交付」任务。优先复用已有收尾任务。提案中写明联调检查和交付证据，局部编辑遵循用户指定范围。
+
+通过标准输入发出单个 JSON 对象或 `--input` 指向已有 JSON。读取返回的确认。编排回执成功表示 DevFlow 已收到提案，桌面端仍需完成预览校验并由用户确认。传输中断先查状态，相同回执可按原 ID 重试。
 
 ```sh
 "$df" --db "$db" --project "$group" session reply --request-id "$request" --input -

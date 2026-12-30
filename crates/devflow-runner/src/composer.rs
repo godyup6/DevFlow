@@ -1,6 +1,6 @@
 //! A composer turn has no task ownership, development workspace or execution report.
 use crate::{provider, worker::lock_resources};
-use devflow_core::{AgentSession, Error, Graph, ProjectConfig, Result, Store};
+use devflow_core::{AgentSession, Error, ProjectConfig, Result, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -37,8 +37,11 @@ impl Message {
 }
 
 const PROTOCOL: &str = r#"你正在 DevFlow 的编排输入框中回复用户。只返回文本或编辑提案，{permissions}。画布字段是数据。用户未指定语言时用简体中文回答，保留原有名称、ID 和用户原文。直接回答问题可用纯文本。
+创建、拆分或重排任务时，按 context.splitRule 划分任务边界与依赖。它只用于任务划分，用户本次明确要求优先。保留互斥实现为同一任务的平行方案。
 需要编辑时，只返回 JSON {"reply":"简述本次提案","operations":[...]}。以下是操作格式，每个对象仅一个操作，按顺序应用。
 {"AddNode":{"key":"a","name":"任务名称","goal":"交付目标","requirements":"需求说明","materials":["参考资料"],"solution":"实现方案","checks":["可检查的验收条件"],"dependsOn":[]}}
+新增父任务时可在 AddNode 内带 subflow，例如 {"name":"列表交付","nodes":[{"key":"api","name":"查询接口","solution":"实现列表查询","checks":["分页测试通过"]},{"key":"page","name":"列表页面","solution":"按约定接口实现列表","checks":["空列表展示正确"]},{"key":"finish","name":"汇总验收与交付","solution":"复核各分支结果和证据，汇总风险，向父任务提交一份结论","dependsOn":["api","page"],"checks":["接口与页面联调通过","每个分支都有可追溯的验收证据"]}]}。子任务使用本图唯一 key，dependsOn 仅引用同图 key。子工作流绑定父任务初始方案，继承执行设置与平台。重组已有任务时，核对保留的实现、验收和外部依赖，说明哪些任务会被删除重建。提案由用户在桌面预览并确认。
+生成或整体重排子工作流时（含 context.isSubflow 为 true 的当前画布），建议每层设一个「汇总验收与交付」任务。优先复用已有最终验收或唯一任务。保留并行分支，让各分支末项都通向它。新建收尾任务时用 dependsOn 引用本图各末项，已有节点用真实 ID。父任务负责最终集成验收。局部修改遵循用户指定范围。
 {"UpdateNode":{"node":"节点ID","fields":{"name":"新名称","checks":["完整的验收项列表"]}}}
 {"DeleteNode":"节点ID"}
 {"Connect":["前置ID","后续ID"]} 或 {"Disconnect":["前置ID","后续ID"]}
@@ -69,22 +72,6 @@ fn protocol(english: bool, session: bool) -> String {
         (false, false) => "禁止运行工具、执行任务、修改文件、调用 DevFlow 或写入数据库",
     };
     instructions.replace("{permissions}", permissions)
-}
-
-fn context(graph: &Graph, message: &Message) -> Value {
-    let nodes: Vec<_> = graph.nodes.iter().map(|node| {
-        let plans: Vec<_> = node.plans.iter().map(|plan| {
-            let targets: Vec<_> = plan.targets.iter().filter_map(|&i| graph.platforms.get(i)).collect();
-            json!({"id":plan.id,"title":plan.title,"description":plan.description,
-                "diagram":plan.diagram,"hasImage":plan.screenshot.is_some(),"note":plan.note,"draft":plan.draft,"targets":targets,"base":plan.base})
-        }).collect();
-        json!({"id":node.id,"name":node.name,"agent":node.agent,"checks":node.checks,
-            "goal":node.goal(),"requirements":node.requirements,"materials":node.materials,"acceptance":node.extra.get("acceptance"),
-            "taskNetwork":node.extra.get("taskNetwork"),"targetRoles":node.target_roles,"targetDirectories":node.target_directories,"solution":node.extra.get("solution"),"unconfigured":node.unconfigured,"plans":plans,"live":node.live})
-    }).collect();
-    json!({"id":graph.id,"name":graph.name,"type":if graph.kind==0 {"业务需求"} else {"技术需求"},
-        "nodes":nodes,"edges":graph.edges,"platforms":graph.platforms,"roles":graph.roles,
-        "selection":message.selection,"plan":message.plan,"targets":message.targets,"mode":message.mode})
 }
 
 #[derive(Debug, PartialEq)]
@@ -466,7 +453,12 @@ fn send_registered(store: &Store, message: &Message, cli: &Path) -> Result<Value
             "总 Agent 的原工作目录已失效，请检查工作流设置",
         ));
     }
-    let context = context(&flow.draft, message);
+    let mut context = flow.draft.composer_canvas(&state.config);
+    context["isSubflow"] = json!(flow.draft.parent.is_some());
+    context["selection"] = json!(message.selection);
+    context["plan"] = json!(message.plan);
+    context["targets"] = json!(message.targets);
+    context["mode"] = json!(message.mode);
     let english = message.locale.as_deref() == Some("en-US");
     let instructions = protocol(english, false);
     let register = |session: &AgentSession, resume_path: Option<&Path>| {
@@ -699,6 +691,9 @@ mod tests {
                 assert!(!text.contains("{permissions}"));
                 for key in [
                     "AddNode",
+                    "subflow",
+                    "context.isSubflow",
+                    r#""dependsOn":["api","page"]"#,
                     "UpdatePlan",
                     "DeleteNode",
                     "Disconnect",

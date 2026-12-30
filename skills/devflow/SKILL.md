@@ -1,11 +1,11 @@
 ---
 name: devflow
-description: Manage DevFlow projects and visual workflows, claim original-session requests, run or review tasks, coordinate Swarm and report delivery. 接收 DevFlow 原会话请求（session claim），在当前 Codex、Claude Code 或 Antigravity 原会话回复编排、执行任务、权限审批、前台代执行、独立验收或协调 Swarm。用户说「devflow swarm it」时，由当前 Agent 自动扫描并配置工程、创建工作流、并行分派开发、独立验收与返工，跟踪至交付。也适用于使用 DevFlow 桌面端和 CLI 管理项目组、编排工作流、配置 Codex、Claude Code、Antigravity 和自定义 Agent、常驻监听、子代理委派、收件箱、任务执行与交接、Git Worktree 隔离开发、验收、代码关联、回退与报告。
+description: Manage DevFlow projects, workflow categories, task breakdown rules and visual workflows, claim original-session requests, run or review tasks, coordinate Swarm and report delivery. 用户说「DevFlow 一键配置组别」或「devflow categories」时，批量管理工作流组别和任务划分规则。接收 DevFlow 原会话请求（session claim），在当前 Codex、Claude Code 或 Antigravity 原会话回复编排、执行任务、权限审批、前台代执行、独立验收或协调 Swarm。用户说「devflow swarm it」时，由当前 Agent 自动扫描并配置工程、创建工作流、并行分派开发、独立验收与返工，跟踪至交付。也适用于使用 DevFlow 桌面端和 CLI 管理项目组、编排工作流、配置 Codex、Claude Code、Antigravity 和自定义 Agent、常驻监听、子代理委派、收件箱、任务执行与交接、Git Worktree 隔离开发、验收、代码关联、回退与报告。
 ---
 
 # DevFlow
 
-<!-- DevFlow 0.34.0 -->
+<!-- DevFlow 0.36.0 -->
 
 For English requests, follow the [English guide](references/english.md). Run `devflow --lang en-US --help` for command discovery. Use the user's language for explanations and preserve protocol values and frozen check names.
 
@@ -17,7 +17,7 @@ For English requests, follow the [English guide](references/english.md). Run `de
 
 收到 `session claim --request-id` 或用户要求处理 DevFlow 队列时，优先按 [原会话领取与回执](references/session.md) 操作。逐条核对 CLI、`--db`、`--project` 和宿主提供的 `CODEX_THREAD_ID`、`CLAUDE_CODE_SESSION_ID` 或 `ANTIGRAVITY_CONVERSATION_ID`。禁止伪造或替换线程 ID。返回 `received` 后按 `kind` 分派。
 
-- `permission` 按[权限审批与前台协助](references/session.md#权限审批与前台协助)核对用户授权、审批范围、任务与工作区。批准后若转给独立验收会话，总会话到此停止。仅当前指定会话可领取，长操作用 `task assist-heartbeat` 续期，最后用 `task assist-submit` 提交实际命令和证据。
+- `permission` 按[权限审批与前台协助](references/session.md#权限审批与前台协助)核对用户授权、审批范围、任务与工作区。前台联网核对 `networkScope` 和 `foregroundNetwork`。转交用户后原总会话可用 `permission confirm` 打开 macOS 确认框。执行中需要新权限先用 `permission extend` 追加申请，返回新 ID 后停止旧申请。批准后若转给独立验收会话，总会话到此停止。仅当前指定会话可领取，长操作用 `task assist-heartbeat` 续期，最后用 `task assist-submit` 提交实际命令和证据。
 - `notice` 接收即完成签收。按 `payload.notice.event` 汇报待验收、等待处理、退回或验收通过。消息只作状态说明，任务操作需另行授权。
 - `failure` 接收即完成通知确认，向用户简报 `payload.failure` 的任务名、平台、失败阶段、原因和恢复条件。仅报告本次失败，禁止自动重试或重新领取。
 - `compose` 只读取本次编排上下文，用 `session reply` 返回 `reply` 和可选 `operations`，由用户预览确认。
@@ -34,11 +34,18 @@ Swarm 总 Agent 接手或持续跟踪时，按[在线协调与离线恢复](refe
 
 ## 定位命令
 
-优先使用用户通过 `DEVFLOW_CLI` 指定的绝对路径。桌面端随包提供 CLI，macOS 位于应用包的 `Contents/Resources/devflow`，Linux 位于应用资源目录的 `devflow`，Windows 位于安装目录的 `devflow.exe`。每次独立的 shell 调用都要设置 `df` 并引用路径。macOS 和 Linux 示例使用当前机器的已安装版本或 PATH。
+收到队列请求时始终沿用通知指定的 CLI、库与项目组。独立调用时，优先使用用户通过 `DEVFLOW_CLI` 指定的绝对路径。桌面端随包提供 CLI，macOS 位于应用包的 `Contents/Resources/devflow`，Linux 位于应用资源目录的 `devflow`，Windows 位于安装目录的 `devflow.exe`。每次独立的 shell 调用都要设置 `df` 并引用路径。macOS 和 Linux 示例使用当前机器的已安装版本或 PATH。
 
 ```sh
 df="${DEVFLOW_CLI:-devflow}"
 if [ -z "${DEVFLOW_CLI:-}" ] && ! command -v devflow >/dev/null 2>&1; then
+  # 从本机已安装的 Skill 软链接定位应用内的配套命令。
+  skill_dir=$(cd "${CODEX_HOME:-$HOME/.codex}/skills/devflow" 2>/dev/null && pwd -P)
+  if [ -n "$skill_dir" ] && [ -x "$skill_dir/../../devflow" ]; then
+    df="$skill_dir/../../devflow"
+  fi
+fi
+if [ "$df" = devflow ] && ! command -v devflow >/dev/null 2>&1; then
   for app in "$HOME/Applications/DevFlow.app" "/Applications/DevFlow.app" \
              "$HOME/Applications/DevFlow Desktop.app" "/Applications/DevFlow Desktop.app"; do
     if [ -x "$app/Contents/Resources/devflow" ]; then
@@ -63,16 +70,22 @@ fi
 - 编排前通过 `project list` 和 `project get --id "$group"` 核对目标项目组的工程目录、角色、规范、Skill 和知识库。用户指定项目或可由目录唯一匹配时，在所有工作流、节点、方案、执行命令和重试中加全局参数 `--project "$group"`。需要切换桌面项目时才用 `project switch`。仅给运行 ID 时可先用 `run get` 读出 `input.groupId`。
 - 按 `input.context.development` 确认冻结的工程、角色和规范，Git 任务以本次领取返回的 `workspace.bindings` 确定开发目录。核对仓库根、子目录、实时分支和工作区，按开发范围使用公共工程。遇到多个候选，优先按用户指定的目录和工程入口缩小范围。仍无法区分时列出候选供用户选择。
 
+## 一键配置组别
+
+用户要求 `devflow categories`、一键配置工作流组别、增删改组别或设置任务划分规则时，按[组别配置指南](references/categories.md)操作。由当前 Agent 识别项目，读取已有组别，生成一份增量配置，使用 `project categories` 预览、提交并核验。保留用户未提及的组别。单条工作流的规则通过 `workflow update --split-rule` 设置。
+
 ## 从需求编排草稿
 
 新建工作流时，已明确的多层分工可直接写入各节点的 `subflow`，整树预览和提交。为现有任务增加子图时，先用 `workflow tree --id` 和 `workflow get --id` 确认任务、开发平台与方案的稳定 ID，按[子工作流](references/authoring.md#子工作流)创建或复用。子任务通过验收后，父任务用 `run context` 查看 `subflow.tasks` 中的运行和摘要，完成集成验收。
+
+生成或整体重排子工作流时，建议每层保留一个「汇总验收与交付」任务，可复用已有联调验收任务或唯一任务。将各并行分支末项用 `dependsOn` 接到它，核对各分支结果和证据，汇总风险，向父任务交付一份结论。各子任务正常提交本项验收，阻塞、冲突和待决策事项及时上报。详见[子工作流收尾规范](references/authoring.md#子工作流收尾规范)。
 
 从 DevFlow 底部输入框收到编排请求时，直接按请求内协议回复正文和可选的 `operations`。画布预览与提交由桌面端处理。以下 CLI 步骤用于用户在外部会话中交付的工作流管理任务。
 
 `workflow create` 和 `workflow generate` 会尝试用当前 Codex 或 Claude Code 原生会话绑定总 Agent。创建前后核对 `mainAgent`。可用 `--session-source desktop` 标记桌面会话，或用 `--no-bind` 创建无绑定的草稿。使用其他适配器时只填写真实会话 ID 和原工作目录。查询、更换与解绑见 [总 Agent 会话](references/authoring.md#总-agent-会话)。
 
 1. 用户要新建或调整工作流时读取 [编排命令和 JSON 示例](references/authoring.md)。用 `workflow list` 获取最新工程修订号。修改已有流程时按稳定 ID 读取 `workflow get --id "$workflow"`。用户明确要独立流程时创建新草稿。仅要求预览时使用 `--dry-run` 后停下。
-2. 先读相关工程入口、模块边界、现有实现、测试和构建配置。按用户指定的平台和角色规划。业务需求按可验收的业务方案和交互拆分，技术需求按架构层、接口和模块依赖拆分。可并行的任务共用上游，互斥实现放入同一个节点的平行方案。每个已配置节点写明工程依据、实现范围、预期结果和可验证的验收项。缺少关键实现信息时保留待配置节点。
+2. 先读相关工程入口、模块边界、现有实现、测试和构建配置。按用户指定的平台和角色规划。新建时读取项目组的 `workflowCategories`，按适合需求的组别及其规则规划。已有工作流按 `workflow get` 返回的 `planning.rule` 划分任务和依赖，桌面编排读取 `payload.context.splitRule`。本次用户明确要求优先，规则只用于任务划分。可并行的任务共用上游，互斥实现放入同一个节点的平行方案。每个已配置节点写明工程依据、实现范围、预期结果和可验证的验收项。缺少关键实现信息时保留待配置节点。
 3. 用 `workflow generate` 一次创建整图，用 `workflow create` 创建空白画布。编辑已有流程使用 `workflow update`、`node`、`edge` 或 `plan` 命令。先预览，核对 `changes`、`staleRuns` 和 `validation`，按用户要求提交。遇到 `conflict` 时重新读草稿，保留并发修改，再根据当前修订重做预览。遇到同名时核对用户要修改的对象或为新流程选择明确可区分的名称。
 4. 提交后读取 `workflow validate --id "$workflow"` 与 `workflow diff --request-id "$id"`。报告工作流名称、ID、修订号、节点及依赖数量、平台角色、待配置项和受影响的运行。默认保存草稿，采用手动模式。用户明确要求发布时，核对会被排除的节点和方案，再运行 `workflow publish --id "$workflow" --revision "$revision"`。用户要求执行时再按下节创建或领取运行。
 
@@ -82,7 +95,7 @@ fi
 
 ## 选择和领取
 
-已领取 Swarm 开发任务后，需要拆分、修改直属子图或新增候选方案时，读取 [执行中自主编排](references/swarm.md#执行中自主编排)。使用 `swarm split`、`swarm amend`、`swarm candidate`。父任务进入 `waiting` 后跟踪子工作流，集成时重新领取父任务。Runner 托管的执行器按收到的输出协议返回拆分请求。主图调整、删除、扩大开发范围或修改项目组配置交由总 Agent 取得用户确认。
+已领取 Swarm 开发任务后，需要拆分、修改直属子图或新增候选方案时，读取 [执行中自主编排](references/swarm.md#执行中自主编排)。按 `run context` 的 `planning.rule` 划分子任务，使用 `swarm split`、`swarm amend`、`swarm candidate`。父任务进入 `waiting` 后跟踪子工作流，集成时重新领取父任务。Runner 托管的执行器按收到的输出协议返回拆分请求。主图调整、删除、扩大开发范围或修改项目组配置交由总 Agent 取得用户确认。
 
 用户要求分派并行任务、子代理协作、进度汇报或处理决策时，读取 [Swarm 委派与收件箱](references/execution.md#swarm-委派与收件箱)。先核对 `run context` 的 `workflowId`、`phase`、`delegation` 和 `inbox`。已委派的开发与返工任务按指定执行者和接手方式处理。原生子代理需要代报时由 `reporter` 持有租约。总 Agent 通过 `agent inbox` 读取未读消息和失效任务，处理后用 `agent ack` 确认或回复。续接时按消息 ID 去重。
 
@@ -151,7 +164,7 @@ fi
 "$df" run get --run "$run" --json
 ```
 
-Git 任务提交前在隔离目录核对所有已跟踪与未跟踪文件，构建产物按项目的忽略规则处理。提交后 `result.files` 是实际仓库相对路径和行号，`result.reportedFiles` 保留上报清单。核对 `result.git` 的基线、提交、引用及补丁，交验后停止写入该工作区。
+Git 任务提交前在隔离目录核对所有已跟踪与未跟踪文件，构建产物按项目的忽略规则处理。开发或返工产生实际改动时，按项目规范和目标分支近期提交风格，在报告顶层填写 `commitMessage`。首行概括实际改动，正文可补充原因，合计最多 4096 字符。省略运行 ID、快照标签和验收流水。独立验收只报告验证结果。提交后 `result.files` 是实际仓库相对路径和行号，`result.reportedFiles` 保留上报清单。核对 `result.git` 的基线、提交、引用及补丁，交验后停止写入该工作区。
 
 向用户说明运行 ID、平台、改动、验证证据和待验收项。普通开发任务提交 `completed` 后停在 `review`，用户可以在桌面端验收，或委托 Agent 验收。启用验收策略时读取最新 `phase`、`status` 和 `result.verification`，需要导出附件时使用 [验收证据命令](references/acceptance.md#读取证据)。
 
@@ -173,7 +186,7 @@ Git 任务提交前在隔离目录核对所有已跟踪与未跟踪文件，构�
 "$df" task review --run "$run" --reject --reviewer "$reviewer" --note "$note" --revision "$revision" --request-id "$reviewId" --dry-run
 ```
 
-4. 检查 `wouldSetStatus`、`wouldQueue`、`verifyNodes`、`staleRuns` 和 `pausedReason`。Git 任务还需查看 `git[].repository`、`branch`、`old`、`new`、`files` 与 `diff`。出现 `recheck=true` 时先在临时目录检出预览的 `new` 提交并按节点要求复验，再为每个需复验的仓库传入 `--verified-head` 和该仓预览的 `old` 完整提交号。正式验收时用同一条命令去掉 `--dry-run`，核对回执和 `run get` 的 `review`。遇到 `conflict` 时重新读取并核对当前工程。`stale_input` 表示需要按最新输入重新发起任务。
+4. 检查 `wouldSetStatus`、`wouldQueue`、`verifyNodes`、`staleRuns` 和 `pausedReason`。Git 任务还需查看 `git[].repository`、`branch`、`old`、`new`、`files` 与 `diff`。正式提交核对 `commitMessage`、`author`、`committer`，调整说明时在预览和确认命令都加 `--commit-message "$message"`。出现 `recheck=true` 时先在临时目录检出预览的 `new` 提交并按节点要求复验，再为每个需复验的仓库传入 `--verified-head` 和该仓预览的 `old` 完整提交号。正式验收时用同一条命令去掉 `--dry-run`，核对回执和 `run get` 的 `review`。遇到 `conflict` 时重新读取并核对当前工程。`stale_input` 表示需要按最新输入重新发起任务。
 5. 报告验收结论、依据、受影响节点和 `next.run` 或暂停原因。退回后该次运行结束，原生效方案保留。用户要求返工时使用 `run retry` 继承原运行和退回说明。Git 工程自动关联符合要求的 UTF-8 文本及只读快照，支持任意后缀和无扩展名文件。普通目录验收后按报告中的文件和行号用 `task link-code` 关联关键代码，用 `run report` 导出报告，详见 [任务调度与运行记录](references/execution.md)。
 
 涉及方案回退、工作区冲突或部分仓库应用中断时，按 [Git 应用与回退](references/execution.md#git-应用与回退) 核对历史和预览。

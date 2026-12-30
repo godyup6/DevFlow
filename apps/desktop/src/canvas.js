@@ -405,22 +405,72 @@ function startGesture(event){
   if(!target||event.shiftKey)cardTap=null
   const background=!previewFrames&&!space&&tool!=='hand'&&onCanvasBackground(event.target)
   drag={node,index,mode,target,background,id:event.pointerId,x:event.clientX,y:event.clientY,view:{...view},moved:false,shift:event.shiftKey}
+  if(mode==='box')drag.origin=canvasPoint(event.clientX,event.clientY)
   if(mode==='resize')drag.initial=frames.get(node.id)
   board.setPointerCapture(event.pointerId)
   event.preventDefault()
 }
-function updateMarquee(event){
-  const rect=board.getBoundingClientRect(),box=$('marquee')
-  const left=Math.min(event.clientX,drag.x),right=Math.max(event.clientX,drag.x)
-  const top=Math.min(event.clientY,drag.y),bottom=Math.max(event.clientY,drag.y)
+function drawMarquee(){
+  // Both the anchor and card frames stay in canvas coordinates as the view scrolls.
+  const x=(drag.pointerX-view.x)/view.k,y=(drag.pointerY-view.y)/view.k
+  const left=Math.min(x,drag.origin.x),right=Math.max(x,drag.origin.x)
+  const top=Math.min(y,drag.origin.y),bottom=Math.max(y,drag.origin.y)
+  const box=$('marquee')
   box.hidden=false
-  box.style.cssText=`left:${left-rect.left}px;top:${top-rect.top}px;width:${right-left}px;height:${bottom-top}px`
+  box.style.cssText=`left:${left*view.k+view.x}px;top:${top*view.k+view.y}px;width:${(right-left)*view.k}px;height:${(bottom-top)*view.k}px`
   drag.ids=[]
   for(const [id,frame] of frames){
-    const r=frame.el.getBoundingClientRect()
-    const hit=r.right>=left&&r.left<=right&&r.bottom>=top&&r.top<=bottom
+    const hit=frame.x+frame.w>=left&&frame.x<=right&&frame.y+frame.h>=top&&frame.y<=bottom
     frame.el.classList.toggle('boxed',hit)
     if(hit)drag.ids.push(id)
+  }
+}
+function marqueeSpeed(position,size){
+  const edge=Math.min(48,size/3)
+  const distance=Math.min(position,size-position)
+  if(distance>=edge)return 0
+  const speed=900*(1-distance/edge)**2
+  return position<edge?speed:-speed
+}
+// Keep the current offset if the user has already panned past the last card.
+function marqueeStep(offset,delta,min,max){
+  if(delta>0)return Math.min(delta,Math.max(0,max-offset))
+  return Math.max(delta,Math.min(0,min-offset))
+}
+function panMarquee(time){
+  drag.panFrame=null
+  const seconds=Math.min(50,Math.max(0,time-drag.panTime))/1000
+  drag.panTime=time
+  const {bounds,rect,speedX,speedY}=drag
+  // Stop each axis independently once the last card clears the edge.
+  const minX=rect.width-64-(bounds.x+bounds.w)*view.k
+  const minY=rect.height-64-(bounds.y+bounds.h)*view.k
+  const maxX=64-bounds.x*view.k
+  const maxY=drag.topInset-bounds.y*view.k
+  const dx=marqueeStep(view.x,speedX*seconds,minX,maxX)
+  const dy=marqueeStep(view.y,speedY*seconds,minY,maxY)
+  if(!dx&&!dy&&seconds>0)return
+  view.x+=dx
+  view.y+=dy
+  applyView()
+  drawMarquee()
+  drag.panFrame=requestAnimationFrame(panMarquee)
+}
+function updateMarquee(event,ending=false){
+  const rect=board.getBoundingClientRect()
+  drag.pointerX=Math.max(0,Math.min(rect.width,event.clientX-rect.left))
+  drag.pointerY=Math.max(0,Math.min(rect.height,event.clientY-rect.top))
+  drawMarquee()
+  if(ending||!drag.bounds)return
+  drag.rect=rect
+  drag.speedX=marqueeSpeed(drag.pointerX,rect.width)
+  drag.speedY=marqueeSpeed(drag.pointerY,rect.height)
+  if(!drag.speedX&&!drag.speedY){
+    if(drag.panFrame!=null)cancelAnimationFrame(drag.panFrame)
+    drag.panFrame=null
+  }else if(drag.panFrame==null){
+    drag.panTime=performance.now()
+    drag.panFrame=requestAnimationFrame(panMarquee)
   }
 }
 function moveGesture(event){
@@ -429,6 +479,10 @@ function moveGesture(event){
   if(!drag.moved&&Math.hypot(dx,dy)<4)return
   if(!drag.moved){
     cardTap=null
+    if(drag.mode==='box'&&frames.size){
+      drag.bounds=bounds([...frames.values()])
+      drag.topInset=Math.max(64,canvasTop())
+    }
     if(drag.mode==='move'){
       drag.items=movingNodes(drag.node)
       const moving=new Set(drag.items.map(n=>frames.get(n.id)))
@@ -464,6 +518,7 @@ function moveGesture(event){
 }
 function clearGesture(){
   const last=drag
+  if(last.panFrame!=null)cancelAnimationFrame(last.panFrame)
   drag=null
   if(board.hasPointerCapture(last.id))board.releasePointerCapture(last.id)
   board.classList.remove('wiring','dragging','resizing')
@@ -483,11 +538,12 @@ function cancelGesture(event){
   }
   if(!drag||event?.pointerId!=null&&drag.id!==event.pointerId)return
   const last=clearGesture()
-  if(last.mode==='pan')view=last.view
+  if(last.mode==='pan'||last.mode==='box')view=last.view
   if(last.moved)draw()
 }
 function endGesture(event){
   if(!drag||drag.id!==event.pointerId)return
+  if(drag.mode==='box'&&drag.moved)updateMarquee(event,true)
   const dest=drag.mode==='wire'&&drag.moved?wireDestination(event,drag.node.id):null
   const last=clearGesture()
   const node=last.node

@@ -91,9 +91,12 @@ impl ParentPlan {
         config
             .name
             .get_or_insert_with(|| format!("{} · {}", node.name, plan.title));
-        config
-            .kind
-            .get_or_insert_with(|| ["business", "technical"][owner.kind as usize].into());
+        if config.kind.is_none() && config.category_id.is_none() {
+            config.category_id = Some(owner.category_id().to_owned());
+            if config.split_rule.is_none() {
+                config.split_rule.clone_from(&owner.split_rule);
+            }
+        }
         config
             .mode
             .get_or_insert_with(|| ["manual", "semi", "auto"][owner.mode as usize].into());
@@ -473,7 +476,7 @@ impl Graph {
 }
 
 fn describe(graph: &Graph) -> Value {
-    json!({"id":graph.id,"name":graph.name,"parent":graph.parent,"archivedAt":graph.archived_at,
+    json!({"id":graph.id,"name":graph.name,"categoryId":graph.category_id(),"parent":graph.parent,"archivedAt":graph.archived_at,
         "published":graph.published,"nodes":graph.nodes.len(),"mode":graph.mode,"roles":graph.roles,
         "platforms":graph.platforms})
 }

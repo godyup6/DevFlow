@@ -224,6 +224,7 @@ pub(super) fn status_for(
     }
     let complete = !nodes.is_empty() && nodes.iter().all(|n| n["status"] == "done");
     let report = json!({"workflow":id,"name":graph.name,"projectId":state.project.group_id,
+        "planning":graph.planning(&state.config),
         "enhancement":graph.enhancement,"limits":super::swarm::limits(graph,&state.config),
         "sourcePolicy":graph.source_policy.unwrap_or(state.config.source_policy),
         "revision":state.revision,"published":graph.published,"mode":graph.mode,"roles":graph.roles,

@@ -456,7 +456,11 @@ function gitPanel(repositories){
       ${repo.stage&&old!==next?`<small class="run-id">${escapeHTML(repo.stage.reference)}</small>`:''}
       ${repo.incoming?`<small title="${escapeHTML(repo.incoming.reference)}">${tr('子图集成')}　${escapeHTML(repo.incoming.base.slice(0,10))} → ${escapeHTML(repo.incoming.tip.slice(0,10))}</small>`:''}
       <small>${escapeHTML(repo.repository)}</small>
-      <code title="${escapeHTML(old+' → '+next)}">${escapeHTML(old.slice(0,10))} → ${escapeHTML(next.slice(0,10))}</code>
+      <code title="${escapeHTML(old+' → '+next)}">${repo.preview?tr('预览提交')+'　':''}${escapeHTML(old.slice(0,10))} → ${escapeHTML(next.slice(0,10))}</code>
+      ${repo.snapshot&&repo.snapshot!==next?`<small title="${escapeHTML(repo.snapshot)}">${tr('方案快照')}　${escapeHTML(repo.snapshot.slice(0,10))}</small>`:''}
+      ${repo.author?`<small>${tr('作者')}　${escapeHTML(repo.author)}</small>`:''}
+      ${repo.committer&&repo.committer!==repo.author?`<small>${tr('提交者')}　${escapeHTML(repo.committer)}</small>`:''}
+      ${repo.commitMessage&&!repo.preview?`<p class="commit-message">${escapeHTML(repo.commitMessage)}</p>`:''}
       ${applied?button('gitCommit',tr('查看提交'),'link',next):''}
       ${repo.root?`<small>${tr('工作区')}　${escapeHTML(repo.root)}</small>`:''}
       ${repo.patch?`<small>${tr('补丁')}　${escapeHTML(repo.patch)}</small>`:''}
@@ -471,8 +475,8 @@ async function showGitCommit(commit){
   try{
     const entry=await services.gitCommit({workflow:active.id,commit})
     entry.recheck=false
-    dialog(tr('本地 Git 提交'),`<h3>${escapeHTML(entry.message)}</h3>
-      <small class="run-id">${escapeHTML(entry.new)}</small>${gitPanel([entry])}`,'',null,true)
+    entry.commitMessage??=entry.message
+    dialog(tr('本地 Git 提交'),`<small class="run-id">${escapeHTML(entry.new)}</small>${gitPanel([entry])}`,'',null,true)
     const diff=modal.querySelector('.git-panel details')
     if(diff)diff.open=true
   }catch(error){sessionNotice(error.message||tr('无法读取提交'))}
@@ -541,10 +545,11 @@ function reportEvidence(evidence){
 }
 function reportBody(report,runId){
   if(!report)return ''
-  const {reportVersion,summary,files,next,evidence,status,previous,note,reason,git,reportedFiles,checks,verification,integrationCheck,developerRequest,developer,...extra}=report
+  const {reportVersion,summary,files,next,evidence,status,previous,note,reason,git,commitMessage,reportedFiles,checks,verification,integrationCheck,developerRequest,developer,...extra}=report
   const message=summary||note||reason||(previous?tr('上一步　')+previous:'')
   const version=value=>value==null?'':`<small>${tr('交付协议 v')}${escapeHTML(value)}</small>`
   return `${version(reportVersion)}${message?`<p>${escapeHTML(message)}</p>`:''}${reportFiles(files,git)}${gitPanel(git)}
+    ${commitMessage&&git?.[0]?.commit?`<p class="commit-message">${tr('建议提交说明')}　${escapeHTML(commitMessage)}</p>`:''}
     ${reportedFiles?.length?`<details><summary>${tr('Agent 填写的文件清单')}</summary>${fileList(reportedFiles)}</details>`:''}
     ${reportEvidence(evidence)}
     ${checkResults(checks,runId)}
@@ -852,19 +857,23 @@ function reviewDialog(run,node,requestId,decision,updates){
   const checks=node.checks.filter(c=>run.acceptance?.rules?.[c]?.required!==false).map(c=>`<label class="check"><input type="checkbox" required>${escapeHTML(checkName(c))} · ${tr('已通过')}</label>`).join('')
   const recheck=updates?.some(repo=>repo.recheck)
   const confirm=recheck?tr('已在新基线上复验并核对试集成结果'):updates?tr('已核对集成目标和实际改动'):tr('已在工程中核实改动和应用结果')
-  const report=updates?{...run.result,files:[],git:updates}:run.result
+  const report=updates?{...run.result,files:[],git:updates.map(repo=>({...repo,preview:!!repo.commitMessage}))}:run.result
+  const delivery=updates?.find(repo=>repo.commitMessage)
+  const editor=delivery?field(tr('Git 提交说明'),`<textarea name="commitMessage" required maxlength="4096">${escapeHTML(delivery.commitMessage)}</textarea>`):''
   const applies=updates?.some(repo=>repo.old!==repo.new)
   const staged=updates?.some(repo=>repo.stage)
   const destination=staged?tr('父级临时分支'):tr('本地目标分支')
   dialog(title,`${taskDefinitionPanel(node)}<section class="box col run-card"><h3>${runPlatform(run)} · ${escapeHTML(node.name)} · ${escapeHTML(run.planTitle)}</h3>
       ${reportBody(report,run.run)}</section>
+    ${editor}
     ${accept?checks+`<label class="check"><input type="checkbox" required>${confirm}</label>`:''}
     ${applies?`<p class="note">${tr('通过后将改动合入')}${destination}${tr('，并切换该平台的生效方案。')}</p>`:''}
     ${field(tr('验收记录'),`<textarea name="note" maxlength="1000" ${accept?'':'required'} placeholder="${accept?tr('可填写验证依据'):tr('填写退回原因')}"></textarea>`)}`,
     applies?(staged?tr('通过并合入父级'):tr('通过并应用到本地')):accept?tr('确认通过'):tr('确认退回'),form=>locked(async()=>{
       decision.note=form.get('note').trim()
       const verifiedHeads=updates?.map(repo=>repo.old)||[]
-      const result=await services.reviewRun({requestId,decision,preview:false,verifiedHeads})
+      const commitMessage=form.get('commitMessage')?.trim()
+      const result=await services.reviewRun({requestId,decision,preview:false,verifiedHeads,commitMessage})
       if(!await refreshProject(result))return
       undoStack=[];redoStack=[]
       if(result.next){
@@ -920,7 +929,7 @@ function assistancePanel(run,controls=true){
   const ticket=run.assistance
   if(!ticket)return ''
   const {requestId,status,permission,policy,decision,deadline}=ticket
-  const {command,workingDirectory,checkpoint,operation,reason,capabilities,expectedArtifacts}=permission
+  const {command,workingDirectory,checkpoint,operation,reason,capabilities,expectedArtifacts,networkScope}=permission
   const approved=decision?.action==='approve'
   const ready=['user','created','sending','queued','waiting','received','failed','reconcile'].includes(status)
   const choices=[]
@@ -935,13 +944,17 @@ function assistancePanel(run,controls=true){
   return `<section class="assistance col">
     <div class="between"><strong>${escapeHTML(assistanceLabel(ticket))}</strong>${tag(assistanceScopes[policy.scope],'wait')}</div>
     <small>${escapeHTML(providerNames[ticket.provider]||ticket.provider)} · ${escapeHTML(ticket.threadId)} · ${new Date(deadline*1000).toLocaleTimeString(appLocale)} ${tr('到期')}</small>
+    ${ticket.previousRequestId?detail(tr('第 {0} 次追加申请',ticket.followupDepth),tr('上一申请 {0} 已停止',ticket.previousRequestId)):''}
     ${detail(operation,reason)}
     <code>${escapeHTML(JSON.stringify(command))}</code>
     ${detail(tr('执行目录'),workingDirectory)}
     ${detail(tr('申请能力'),capabilities?.join(tr('、')))}
+    ${capabilities?.includes('network')?detail(tr('联网用途'),networkPurposes[networkScope]||tr('未指定用途，需核实范围')):''}
+    ${ticket.canNetwork?detail(tr('单次后台联网'),tr('覆盖下一个后台进程的所有操作')):''}
     ${detail(tr('检查点'),checkpoint)}
     ${detail(tr('预期产物'),expectedArtifacts?.join(tr('、')))}
     ${detail(tr('审批意见'),decision?.note)}
+    ${decision?.grantId?detail(tr('已复用工作流授权'),decision.grantId):''}
     ${detail(tr('前台心跳'),ticket.lastHeartbeat&&new Date(ticket.lastHeartbeat*1000).toLocaleTimeString(appLocale))}
     ${ticket.networkDenied?`<small>${tr('本节点禁止联网')}</small>`:''}
     ${ticket.result?.report?reportBody(assistanceEvidence(ticket.result.report),run.run):''}
@@ -967,15 +980,17 @@ function confirmAssistance(action,requestId){
   if(!run)return sessionNotice(tr('申请已结束，请刷新运行记录'))
   const group=data.groupId
   const label=assistanceActions[action]
+  const remember=action==='approve'&&run.assistance.canRemember
   const help={
     network:tr('仅下一次后台进程可以联网，适用于本次隔离工作区的全部操作。'),
-    approve:run.assistance.policy.scope==='task'?tr('允许总 Agent 代执行或接管整个开发任务。'):tr('总 Agent 领取后在指定工作区执行，宿主可能另外要求批准。'),
+    approve:run.assistance.canTakeover?tr('允许总 Agent 代执行或接管整个开发任务。'):tr('总 Agent 领取后在指定工作区执行，宿主可能另外要求批准。'),
     background:tr('在当前权限范围内重试受阻操作。'),reject:tr('本次执行将停止，保留工作区和检查点。'),resume:tr('将前台证据交回后台执行器继续开发。')
   }
   if(run.assistance.requiresVerifier)help.approve=tr('请选择未参与开发的独立桌面会话。批准后由该会话领取并提交验收证据。')
   else if(run.phase==='verify'&&run.assistance.policy.verificationSession)help.approve=tr('批准后由指定的独立验收会话领取并提交证据。')
   dialog(label+' · '+run.nodeName,`${assistancePanel(run,false)}<p>${help[action]}</p>
     ${action==='approve'&&run.assistance.requiresVerifier?verifierFields():''}
+    ${remember?`<label class="check"><input type="checkbox" name="rememberWorkflow">${tr('成功后在本工作流记住相同目录、命令和权限的前台操作，可在工作流设置中撤销。')}</label>`:''}
     ${action==='resume'?'':field(tr('审批意见'),`<textarea name="note" maxlength="1000" required>${label}</textarea>`)}`,
     label,async form=>{
       const submit=modal.querySelector('[type=submit]')
@@ -983,6 +998,7 @@ function confirmAssistance(action,requestId){
       submit.disabled=true
       try{
         const decision={action}
+        if(remember&&form.has('rememberWorkflow'))decision.action='approve_workflow'
         if(action==='approve'&&run.assistance.requiresVerifier){
           decision.action='approve_verification'
           decision.session=readVerifier(form)

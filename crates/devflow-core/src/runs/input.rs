@@ -204,7 +204,7 @@ impl Inputs {
                 .iter()
                 .find(|g| g["id"] == child.id)
                 .ok_or(Error::Stale)?;
-            if !crate::author::report::diff(prior, child)?.is_empty() {
+            if !crate::author::report::matches_release(prior, child)? {
                 return Err(Error::Stale);
             }
         }

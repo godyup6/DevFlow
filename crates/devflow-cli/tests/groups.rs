@@ -25,6 +25,218 @@ fn change(cli: &Cli, args: &[&str], revision: &str, request: &str) -> Value {
 }
 
 #[test]
+fn category_batch_moves_archived_trees_and_preserves_workflow_overrides() {
+    let cli = Cli::new();
+    let file = cli.input(json!({"name":"历史图","type":"technical","nodes":[
+        {"key":"parent","name":"功能","solution":"交付","subflow":{"nodes":[
+            {"key":"child","name":"实现","solution":"代码"}]}}
+    ]}));
+    let root = cli.run(&[
+        "workflow",
+        "generate",
+        "--input",
+        &file,
+        "--revision",
+        "0",
+        "--request-id",
+        "root",
+    ]);
+    let flow = root["workflow"].as_str().unwrap();
+    let child = root["subflows"][0]["workflow"].as_str().unwrap();
+    let group = cli.run(&["project", "get"]);
+    let id = group["group"]["id"].as_str().unwrap();
+    let get = |workflow: &str| cli.run(&["workflow", "get", "--id", workflow]);
+    assert_eq!(
+        group["group"]["config"]["workflowCategories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(get(child)["planning"]["id"], "technical");
+    cli.run(&[
+        "workflow",
+        "update",
+        "--id",
+        child,
+        "--split-rule",
+        "按交付物",
+        "--revision",
+        "1",
+        "--request-id",
+        "override",
+    ]);
+    let snapshot = cli.run(&[
+        "workflow",
+        "snapshot",
+        "--id",
+        flow,
+        "--name",
+        "技术",
+        "--revision",
+        "2",
+        "--request-id",
+        "snapshot",
+    ]);
+    cli.run(&[
+        "workflow",
+        "archive",
+        "--id",
+        flow,
+        "--revision",
+        "3",
+        "--request-id",
+        "archive",
+    ]);
+    let category = json!({"id":"bugs","name":"修复","rule":"复现、修复、回归"});
+    let patch = cli.input(json!({"upsert":[category],"remove":["technical"],"moveTo":"bugs"}));
+    let args = ["categories", "--id", id, "--input", &patch];
+    let preview = change(&cli, &[&args[..], &["--dry-run"]].concat(), "4", "batch");
+    assert_eq!(preview["movedWorkflows"].as_array().unwrap().len(), 2);
+    assert_eq!(get(flow)["planning"]["id"], "technical");
+    let result = change(&cli, &args, "4", "batch");
+    assert_eq!(change(&cli, &args, "4", "batch"), result);
+    assert_eq!(get(flow)["planning"], category);
+    assert_eq!(get(child)["planning"]["rule"], "按交付物");
+    assert!(get(child)["workflow"]["archivedAt"].is_number());
+    cli.run(&[
+        "workflow",
+        "restore",
+        "--id",
+        flow,
+        "--revision",
+        "5",
+        "--request-id",
+        "restore",
+    ]);
+    cli.run(&[
+        "workflow",
+        "restore-snapshot",
+        "--id",
+        flow,
+        "--snapshot",
+        snapshot["snapshot"].as_str().unwrap(),
+        "--revision",
+        "6",
+        "--request-id",
+        "snapshot-back",
+    ]);
+    assert_eq!(get(child)["planning"]["id"], "bugs");
+    cli.run(&[
+        "workflow",
+        "update",
+        "--id",
+        child,
+        "--split-rule",
+        "",
+        "--revision",
+        "7",
+        "--request-id",
+        "inherit",
+    ]);
+    assert_eq!(get(child)["planning"], category);
+    let backup = serde_json::to_string(&cli.db().read().unwrap()).unwrap();
+    let copy = Cli::new();
+    copy.db().import(&backup).unwrap();
+    assert_eq!(
+        copy.run(&["workflow", "get", "--id", flow])["planning"],
+        category
+    );
+    cli.input(json!({"remove":["bugs","business"]}));
+    change(&cli, &args, "8", "empty");
+    assert_eq!(get(child)["planning"]["id"], "ungrouped");
+    assert_eq!(get(flow)["workflow"]["nodes"].as_array().unwrap().len(), 1);
+    let blank = cli.run(&[
+        "workflow",
+        "create",
+        "--name",
+        "空白",
+        "--revision",
+        "9",
+        "--request-id",
+        "empty-draft",
+    ]);
+    assert_eq!(
+        get(blank["workflow"].as_str().unwrap())["planning"]["id"],
+        "ungrouped"
+    );
+}
+
+#[test]
+fn category_configuration_is_scoped_validated_and_idempotent() {
+    let cli = Cli::new();
+    let first = change(&cli, &["create", "--name", "First"], "0", "first");
+    let id = first["currentId"].as_str().unwrap();
+    let other = change(&cli, &["create", "--name", "Other"], "1", "other");
+    let file = cli.input(json!({"upsert":[
+        {"id":"business","name":"产品改进","rule":"按用户旅程"},
+        {"id":"release","name":"发布","rule":"按版本"}]}));
+    let args = ["categories", "--id", id, "--input", &file];
+    let applied = change(&cli, &args, "2", "configure");
+    assert_eq!(change(&cli, &args, "3", "repeat")["changed"], false);
+    assert_eq!(
+        applied["group"]["config"]["workflowCategories"][0]["name"],
+        "产品改进"
+    );
+    let check = cli.run(&[
+        "project",
+        "get",
+        "--id",
+        other["group"]["id"].as_str().unwrap(),
+    ]);
+    assert_eq!(check["group"]["config"], first["group"]["config"]);
+    let invalid = [
+        &["project"][..],
+        &args,
+        &["--request-id", "invalid", "--revision", "3"],
+    ]
+    .concat();
+    for value in [
+        json!({"remove":["release"],"moveTo":"release"}),
+        json!({"upsert":[{"id":"duplicate","name":" 发布 ","rule":"拆分"}],"remove":["business"]}),
+        json!({"upsert":[{"id":"ungrouped","name":"其他","rule":"拆分"}]}),
+        json!({"upsert":[{"id":"custom","name":"空规则","rule":" "}]}),
+    ] {
+        cli.input(value);
+        cli.call(&invalid, Some("invalid_input"));
+    }
+    assert_eq!(cli.run(&["project", "get"])["group"], applied["group"]);
+    let flow = cli.run(&[
+        "workflow",
+        "create",
+        "--name",
+        "发版",
+        "--category",
+        "release",
+        "--revision",
+        "3",
+        "--request-id",
+        "draft",
+    ]);
+    let workflow = flow["workflow"].as_str().unwrap();
+    assert_eq!(
+        cli.run(&["workflow", "get", "--id", workflow])["planning"]["rule"],
+        "按版本"
+    );
+    cli.run(&[
+        "workflow",
+        "update",
+        "--id",
+        workflow,
+        "--category",
+        "business",
+        "--revision",
+        "4",
+        "--request-id",
+        "move",
+    ]);
+    assert_eq!(
+        cli.run(&["workflow", "get", "--id", workflow])["planning"]["rule"],
+        "按用户旅程"
+    );
+}
+
+#[test]
 fn discovery_uses_workspace_markers_and_preserves_manual_bindings() {
     let cli = Cli::new();
     let root = cli.0.path().canonicalize().unwrap();
@@ -208,12 +420,25 @@ fn scoped_workflow_and_run_receive_the_correct_project_configuration() {
         "--request-id",
         "claim",
     ]);
+    let patch = cli.input(json!({"remove":["business"],"moveTo":"technical"}));
+    let changed = change(
+        &cli,
+        &["categories", "--id", id, "--input", &patch],
+        "3",
+        "move",
+    );
+    assert_eq!(changed["staleRuns"], json!([]));
+    assert_eq!(
+        cli.db().run_context(job).unwrap()["planning"]["id"],
+        "technical"
+    );
+    assert_eq!(cli.db().run(job).unwrap()["input"], record["input"]);
     let patch = cli.input(json!({"conventions":"新规范"}));
     let update = ["update", "--id", id, "--input", &patch];
-    let preview = change(&cli, &[&update[..], &["--dry-run"]].concat(), "3", "change");
+    let preview = change(&cli, &[&update[..], &["--dry-run"]].concat(), "4", "change");
     assert_eq!(preview["staleRuns"], json!([job]));
     assert_eq!(cli.db().run(job).unwrap()["status"], "claimed");
-    change(&cli, &update, "3", "change");
+    change(&cli, &update, "4", "change");
     assert_eq!(cli.db().run(job).unwrap()["status"], "stale");
     assert_eq!(cli.db().run(job).unwrap()["input"], record["input"]);
     assert_eq!(cli.db().read().unwrap().project.group_id, first);

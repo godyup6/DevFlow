@@ -13,6 +13,8 @@ function createDevFlowService({core, event}) {
     sendMessage: args => core.invoke('send_message', args),
     nativeSessions: args => core.invoke('native_sessions', args),
     decideAssistance: args => core.invoke('decide_assistance', args),
+    assistanceGrants: args => core.invoke('assistance_grants', args),
+    revokeAssistanceGrant: args => core.invoke('revoke_assistance_grant', args),
     sessionRequests: args => core.invoke('session_requests', args),
     dismissSessionPreview: args => core.invoke('dismiss_session_preview', args),
     cancelSession: args => core.invoke('cancel_session', args),

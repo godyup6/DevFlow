@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Graph, Project, Result};
 
@@ -62,8 +63,14 @@ pub(super) fn confirm_impact(
     revision: u64,
     confirmation: Option<Value>,
 ) -> Result<()> {
-    let impact = json!({"workflow":result["workflow"],"requestId":request_id,"revision":revision,
+    let mut impact = json!({"workflow":result["workflow"],"requestId":request_id,"revision":revision,
         "changes":result["changes"],"staleRuns":result["staleRuns"],"affectedResults":result["affectedResults"]});
+    if let Some(children) = result.get("subflows") {
+        // Keep the full trees on the Rust side of the comparison. WebKit
+        // round-trips coordinates such as 0.0 as integers, changing JSON equality.
+        let digest = Sha256::digest(serde_json::to_vec(children)?);
+        impact["subflowsDigest"] = json!(digest.as_slice());
+    }
     if let Some(expected) = confirmation {
         if impact != expected {
             return Err(Error::invalid("变更内容或受影响的运行已变化，请重新预览"));
@@ -162,6 +169,8 @@ fn items(graph: &Value) -> BTreeMap<Item, Value> {
             &[
                 "name",
                 "type",
+                "categoryId",
+                "splitRule",
                 "mode",
                 "platforms",
                 "roles",
@@ -255,6 +264,19 @@ fn change(item: &Item, before: Option<&Value>, after: Option<&Value>) -> Value {
         entry["after"] = value.clone();
     }
     entry
+}
+
+// Planning preferences can change without invalidating a published child task.
+pub(crate) fn matches_release(before: &Value, after: &Graph) -> Result<bool> {
+    let definition = |graph: &Value| {
+        let mut entries = items(graph);
+        if let Some(Value::Object(flow)) = entries.get_mut(&Item::Workflow) {
+            flow.remove("categoryId");
+            flow.remove("splitRule");
+        }
+        entries
+    };
+    Ok(definition(before) == definition(&serde_json::to_value(after)?))
 }
 
 pub(crate) fn diff(before: &Value, after: &Graph) -> Result<Vec<Value>> {

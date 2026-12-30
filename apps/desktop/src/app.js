@@ -12,7 +12,6 @@ const targetName=id=>platformLabels.has(id)?tr(platformLabels.get(id)):id
 const platformIds=(flow=active)=>flow?.platforms??projectConfig.platforms
 const platformName=i=>targetName(platformIds()[i])
 const indices=items=>items.map((_,i)=>i)
-const kinds = localizedLabels(['业务需求', '技术需求'])
 const modes = localizedLabels(['手动', '半自动', '全自动'])
 const agents = ['Codex','Antigravity','Claude Code','Gemini CLI']
 const checkLabels=['编译检查','单元测试','截图对比','人工确认']
@@ -65,9 +64,11 @@ function taskChain(type,titles,ids=platformIds()){
 }
 // Repeated snapshots and duplicated nodes can refer to the same local image.
 // Keep just one copy on disk. Workflow JSON exports still embed their own images.
-function storedProject(project=data){
+function storedProject(project,includeCategories=false){
   const images=[]
-  return JSON.stringify({...project,images},(key,value)=>{
+  const document={...project,images}
+  const backup=includeCategories?{project:document,config:{workflowCategories:categories()}}:document
+  return JSON.stringify(backup,(key,value)=>{
     if(key!=='screenshot'||typeof value!=='string'||!value)return value
     const index=images.indexOf(value)
     return index<0?images.push(value)-1:index
@@ -80,7 +81,7 @@ let selected=null, platform=-1, tab=0, focused=-1, view={x:0,y:0,k:1}
 let multi=new Set()
 const isSelected=id=>selected===id||multi.has(id)
 const selection=()=>active?.nodes.filter(n=>isSelected(n.id))??[]
-let undoStack=[],redoStack=[],collapsed=[false,false],hiddenInfo=compact(),hiddenSide=false
+let undoStack=[],redoStack=[],collapsed=new Set(),hiddenInfo=compact(),hiddenSide=false
 let modalSubmit,toastTimer,tool='select',drag=null,space=false
 const width=236,height=132,rowPitch=226,columnGap=43,rowGap=60
 const getNode=id=>active?.nodes.find(n=>n.id===id)
@@ -125,7 +126,7 @@ function save(){
   data.expandedPlans=[...expandedPlans]
   data.focused=focused
   data.focusedPlan=currentNode()?.plans[focused]?.id??null
-  data.panels={hiddenInfo,hiddenSide,collapsed,tab,mapPreference}
+  data.panels={hiddenInfo,hiddenSide,collapsedCategories:[...collapsed],expandedWorkflows:[...expandedWorkflows],tab,mapPreference}
   return persist(data)
 }
 function toast(msg){
@@ -137,7 +138,7 @@ function toast(msg){
 let editingField=null
 const selectionState=()=>({selected,focused,multi:[...multi]})
 function checkpoint(previousSelection=selectionState()){
-  clearPreview()
+  clearPreview(false)
   editingField=null
   undoStack.push({body:snapshotOf(),...previousSelection})
   if(undoStack.length>50)undoStack.shift()
@@ -150,12 +151,14 @@ function record(label,note='',node=null,agent=node?.agent||tr('本地'),source='
 }
 function goBack(from,to){
   if(!from.length)return
-  clearPreview()
+  clearPreview(false)
   editingField=null
   to.push({body:snapshotOf(),...selectionState()})
   const last=from.pop()
   const refit=!active.nodes.length||!last.body.nodes.length
   const target=active.platforms[platform]
+  delete active.categoryId
+  delete active.splitRule
   Object.assign(active,last.body,{published:active.published})
   platform=active.platforms.indexOf(target)
   multi=new Set(last.multi)
@@ -262,7 +265,7 @@ function fit(){
   applyView()
 }
 function applyView(){
-  if(!previewFrames)rememberProjectView()
+  if(!previewFrames&&drag?.mode!=='box')rememberProjectView()
   hideWireInsert()
   $('plane').style.transform=`translate(${view.x}px,${view.y}px) scale(${view.k})`
   $('plane').style.setProperty('--grip',Math.min(42,Math.max(18,17/view.k))+'px')
@@ -375,29 +378,12 @@ function setToolbar(content){
     ${active?'<span class="vr"></span>'+actionIcon('info','PanelRight',tr('详情面板'),'',19):''}`
   updatePanels()
 }
-function shell(){
-  app.classList.toggle('no-flow',!active)
-  const roots=data.flows.filter(flow=>!flow.parent)
-  const available=roots.filter(flow=>!flow.archivedAt)
-  const archiveCount=roots.length-available.length
-  const path=flowPath(active)
+function renderSidebar(path){
   const sidebar=$('sidebar')
-  const header=projectButton(false)
-  if(storage.noGroup){
-    sidebar.innerHTML=projectButton(true)
-    setToolbar(header)
-    $('emptyProject').innerHTML=`${icon('Layers',32)}<h2>${tr('选择一个项目组开始')}</h2>
-       <div class="row">${button('groupArchives',tr('已归档项目组'),'btn')}${button('newGroup',icon('Plus')+tr('新建项目组'),'btn solid')}</div>`
-    return
-  }
+  const archiveCount=data.flows.filter(flow=>!flow.parent&&flow.archivedAt).length
   const markup=`${projectButton(true)}
     ${button('create',`${icon('Plus',16)}${tr('新建工作流')} <kbd>${shortcut('N')}</kbd>`,'btn newflow')}
-    <div class="list">${kinds.map((type,i)=>`<div class="between group">
-      ${button('collapse',`${icon(collapsed[i]?'ChevronRight':'ChevronDown',13)} ${type}`,'',i)}
-      ${actionIcon('create','Plus',tr('新建')+type,String(i),15)}</div>
-      ${collapsed[i]?'':available.filter(f=>f.type===i).map(f=>`<div class="flow-entry">
-        ${button('openFlow',icon('Workflow',16)+ell(f.name),'nav',f.id,f.name)}
-        ${actionIcon('archive','Archive',tr('归档「')+f.name+tr('」'),f.id,15)}</div>`).join('')}`).join('')}</div>
+    <div class="list">${categoryList()}</div>
     <div class="sidebar-foot">
       ${button('archives',icon('Archive',17)+tr('已归档')+(archiveCount?'<span class="archive-count">'+archiveCount+'</span>':''),'nav')}
       ${button('memory',icon('BookOpen',17)+tr('项目知识库'),'nav')}
@@ -412,9 +398,26 @@ function shell(){
     sidebarMarkup=markup
     sidebar.querySelector('.list').scrollTop=scrollTop
   }
+  const visible=path.find(flow=>!expandedWorkflows.has(flow.id))??active
   for(const entry of sidebar.querySelectorAll('[data-do="openFlow"]')){
-    entry.classList.toggle('active',entry.dataset.id===path[0]?.id)
+    entry.classList.toggle('active',entry.dataset.id===visible?.id)
+    if(entry.dataset.id===active?.id)entry.setAttribute('aria-current','page')
+    else entry.removeAttribute('aria-current')
   }
+  return archiveCount
+}
+function shell(){
+  app.classList.toggle('no-flow',!active)
+  const header=projectButton(false)
+  if(storage.noGroup){
+    $('sidebar').innerHTML=projectButton(true)
+    setToolbar(header)
+    $('emptyProject').innerHTML=`${icon('Layers',32)}<h2>${tr('选择一个项目组开始')}</h2>
+       <div class="row">${button('groupArchives',tr('已归档项目组'),'btn')}${button('newGroup',icon('Plus')+tr('新建项目组'),'btn solid')}</div>`
+    return
+  }
+  const path=flowPath(active)
+  const archiveCount=renderSidebar(path)
   if(!active){
     setToolbar(header+'<div class="grow"></div><div class="row saved" id="saved"></div>')
     $('emptyProject').innerHTML=`${icon(archiveCount?'Archive':'Workflow',32)}<h2>${archiveCount?tr('所有工作流均已归档'):tr('新建第一条工作流')}</h2>
@@ -726,8 +729,9 @@ function inspect(){
       <span class="inspect-title">${tr('当前工作流')}</span>${actionIcon('hide','X',tr('关闭详情'))}</div>
       <div class="scroll stack">
         <div class="col"><h2 class="workflow-name">${escapeHTML(active.name)}</h2>
-          <div class="row">${tag(kinds[active.type],'on')}${tag(modes[active.mode])}${active.enhancement==='swarm'?tag('Swarm','on'):''}</div>
+          <div class="row workflow-tags">${tag(categoryName(flowCategory(active)),'on')}${tag(modes[active.mode])}${active.enhancement==='swarm'?tag('Swarm','on'):''}</div>
         </div>
+        ${splitRule(active)?`<div class="col"><h3>${tr('任务划分规则')}</h3><p class="note split-rule">${escapeHTML(splitRule(active))}</p></div>`:''}
         <div class="col">
           <div class="between"><h3>${active.nodes.length} ${tr('个节点')}</h3>${tag(active.edges.length+tr(' 条连线'))}</div>
           ${active.nodes.map(item=>{
@@ -785,9 +789,10 @@ function switchFlow(flow,fromSidebar=false){
   selected=active?.nodes[0]?.id??null
   tool='select'
   undoStack=[];redoStack=[];platform=-1;tab=0;focused=-1
-  if(flow)collapsed[flow.type]=false
+  if(flow)revealWorkflow(flow)
   const restored=restoreCamera()
   render(!restored)
+  if(!fromSidebar)$('sidebar').querySelector('[aria-current="page"]')?.scrollIntoView({block:'nearest'})
 }
 function chooseNode(id,index=-1){
   multi.clear()
@@ -933,7 +938,7 @@ function showArchives(){
     return `<div class="box between archived-flow">
       <div class="grow">
         <div class="row"><h3>${escapeHTML(flow.name)}</h3>${flowNameTaken(flow.name)?tag(tr('名称已占用'),'wait'):''}</div>
-        <div class="small muted">${kinds[flow.type]} · ${flow.nodes.length} ${tr('个节点 ·')} ${date} ${tr('归档')}</div>
+        <div class="small muted">${escapeHTML(categoryName(flowCategory(flow)))} · ${flow.nodes.length} ${tr('个节点 ·')} ${date} ${tr('归档')}</div>
         ${titles?'<div class="small ell">'+escapeHTML(titles)+(flow.nodes.length>3?'…':'')+'</div>':''}
       </div>
       ${button('unarchive',icon('RotateCcw',14)+tr('恢复'),'btn',flow.id)}
@@ -958,15 +963,20 @@ function restoreArchive(id){
     ${field(tr('恢复后的工作流名称'),textInput('title',suggestion))}`,tr('恢复工作流'),form=>restoreAs(form.get('title').trim()))
   modal.querySelector('input').select()
 }
-function setup(create,type=0){
+function setup(create,categoryId){
   if(storage.noGroup)return editProjectGroup()
   const settings=create?{}:active
+  const initialCategory=create?categoryId||defaultCategory().id:flowCategory(active).id
   const swarm=settings.enhancement==='swarm'
   const ids=create?projectConfig.platforms:active.platforms
   const additions=create||active.parent?[]:projectConfig.platforms.filter(id=>!ids.includes(id))
   dialog(create?tr('新建工作流'):tr('工作流设置'),`
     ${field(tr('工作流名称'),textInput('title',create?'':active.name,tr('例如，通知中心改版')))}
-    <div class="two">${field(tr('需求类型'),selectBox('kind',kinds,create?type:active.type))}${field(tr('执行模式'),selectBox('mode',modes,create?1:active.mode))}</div>
+    <div class="two">${field(tr('工作流组别'),categorySelect(initialCategory))}${field(tr('执行模式'),selectBox('mode',modes,create?1:active.mode))}</div>
+    <div class="col">
+      ${field(tr('任务划分规则'),`<textarea name="splitRule" rows="3" maxlength="4000">${escapeHTML(settings.splitRule??'')}</textarea>`)}
+      <span class="note">${tr('留空沿用组别规则，填写后仅对当前工作流生效。')}</span>
+    </div>
     ${field(tr('增强模式'),selectBox('enhancement',[tr('普通'),tr('Swarm 并行执行')],swarm?1:0))}
     <section id="swarmSettings" ${swarm?'':'hidden'}>
       ${sourcePolicyField(settings,true)}
@@ -990,10 +1000,13 @@ function setup(create,type=0){
       const added=form.getAll('appendTarget')
       const platforms=[...ids,...added]
       const roles=[...rolesFrom(form,ids),...added.map(id=>roleOptions[+form.get('appendRole-'+id)])]
-      const name=form.get('title').trim(),kind=+form.get('kind'),mode=+form.get('mode')
+      const name=form.get('title').trim(),mode=+form.get('mode')
+      const categoryId=form.get('categoryId')
+      const rule=form.get('splitRule').trim()
       if(!roles.includes('开发'))return fail(tr('请至少选择一个开发平台'))
       if(flowNameTaken(name,create?null:active.id))return fail(tr('已有同名工作流'))
-      const config={name,platforms,type:kind?'technical':'business',mode:['manual','semi','auto'][mode],roles}
+      const config={name,platforms,categoryId,mode:['manual','semi','auto'][mode],roles}
+      if(rule!==(settings.splitRule??''))config.splitRule=rule
       const prior=create?defaultAssistance:effectiveAssistance(active)
       const assistance=readAssistance(form,prior)
       if(!assistance)return
@@ -1022,7 +1035,7 @@ function setup(create,type=0){
           if(!flow.nodes.length)focusPrompt()
         }
         if(seed===2){
-          const flow={...template(name,kind),mode,roles,enhancement:config.enhancement,...limits}
+          const flow={...template(name,Number(categoryId==='technical')),categoryId,mode,roles,enhancement:config.enhancement,...limits}
           if(config.assistance)flow.assistance=config.assistance
           if(sourcePolicy!=='inherit')flow.sourcePolicy=sourcePolicy
           data.flows.push(flow)
@@ -1035,7 +1048,7 @@ function setup(create,type=0){
       const session=readMainAgent(form)
       if(session===undefined)return
       const bindingChanged=JSON.stringify(session)!==JSON.stringify(active.mainAgent??null)
-      const configChanged=config.assistance!=null||added.length>0||config.maxSubflowDepth!=null||name!==active.name||kind!==active.type||mode!==active.mode||
+      const configChanged=config.assistance!=null||added.length>0||config.maxSubflowDepth!=null||name!==active.name||categoryId!==initialCategory||config.splitRule!=null||mode!==active.mode||
         config.enhancement!==(active.enhancement??'normal')||config.sourcePolicy!=null||swarmLimits.some(key=>key in config)||
         roles.some((role,i)=>role!==active.roles[i])
       if(!bindingChanged&&!configChanged){
@@ -1046,6 +1059,7 @@ function setup(create,type=0){
       applyEdit(edit,()=>{
         setAppearance(appearance)
         platform=-1;focused=-1
+        revealWorkflow(active)
         if(bindingChanged){
           delete data.composerAgents?.[active.id]
           clearPreview()
@@ -1056,8 +1070,10 @@ function setup(create,type=0){
   modal.querySelector('[name="enhancement"]').onchange=event=>{
     $('swarmSettings').hidden=event.target.value!=='1'
   }
+  wireSplitRule()
   if(!create)wireMainAgentFields()
   wireAssistanceFields()
+  if(!create)showWorkflowGrants(settings.id)
 }
 const acceptanceModes=localizedLabels({basic:'人工确认',manual:'逐项自检后人工确认',agent:'独立验收后人工确认',auto:'独立验收后自动生效'})
 const evidenceKinds=localizedLabels({text:'文字',log:'日志',screenshot:'截图',report:'测试报告'})
@@ -1498,7 +1514,8 @@ async function exportFile(name,contents){
 async function handoff(){
   const n=currentNode()
   if(waitForConfiguration(n))return
-  const notes=[`# ${active.name} · ${n.name}`,`${tr('项目组')} ${data.project} · ${kinds[active.type]} · ${modes[active.mode]}`,
+  const notes=[`# ${active.name} · ${n.name}`,`${tr('项目组')} ${data.project} · ${categoryName(flowCategory(active))} · ${modes[active.mode]}`,
+    ...(splitRule(active)?[tr('任务划分规则')+' '+splitRule(active)]:[]),
     `${tr('任务目标')} ${n.goal||n.name}`,...(n.requirements?[n.requirements]:[]),
     ...(n.materials||[]).map(item=>tr('参考资料 ')+item),
     `${tr('执行 Agent')} ${n.agent}`,`${tr('验收项')} ${n.checks.map(checkName).join(tr('、'))}`,...indices(active.roles).filter(i=>nodeRole(n,i)!=='跳过').map(i=>{
@@ -1626,6 +1643,13 @@ function readWorkflowGraph(raw){
   const links=raw.edges.map(([a,b])=>[ids.indexOf(a),ids.indexOf(b)])
   const f=workflow(suggestFlowName(string(raw.name,72).trim(),tr(' · 导入')),raw.type,nodes,links)
   if(!levels(f))throw Error()
+  const category=flowCategory(raw)
+  f.categoryId=category.id
+  const rule=raw.splitRule??(raw.categoryRule!==category.rule?raw.categoryRule:null)
+  if(rule!=null){
+    if(typeof rule!=='string'||rule.length>4000)throw Error()
+    if(rule.trim())f.splitRule=rule.trim()
+  }
   f.platforms=platforms
   f.roles=raw.roles
   f.mode=modes[raw.mode]?Number(raw.mode):1
@@ -1689,7 +1713,7 @@ function menu(){
   const version=active.published
   const matches=active.snapshots.filter(s=>s.name==='发布 v'+version&&s.body.published===version)
   const status=!version?tr('草稿'):matches.length===1?tr('已发布 v')+version:tr('历史编号 v')+version+tr(' · 缺少唯一发布快照')
-  dialog(active.name,`<div class="between">${tag(kinds[active.type])}${tag(status,'on')}</div>
+  dialog(active.name,`<div class="between">${tag(categoryName(flowCategory(active)))}${tag(status,'on')}</div>
     ${notice}${blocked.size?`<p class="note">${tr('发布时仅包含已配置且上游配置完整的节点。导出 JSON 和保存快照会保留全部草稿。')}</p>`:''}
     <div class="col">${options.map(([a,i,label])=>button(a,icon(i)+label,'item')).join('')}</div>`)
 }
@@ -1715,14 +1739,27 @@ function memory(){
 function handle(action,id,context=null){
   const n=context?.node??currentNode(),i=Number(id)
   switch(action){
-    case 'create':setup(true,i||0);break
+    case 'create':setup(true,id);break
+    case 'newCategory':editCategory();break
+    case 'editCategory':editCategory(id);break
+    case 'deleteCategory':deleteCategory(id);break
     case 'settings':setup(false);break
     case 'sidebar':
       clearTimeout(sidebarCloseTimer)
       if(narrow())app.classList.toggle('reveal')
       else hiddenSide=!hiddenSide
       updatePanels();save();break
-    case 'collapse':collapsed[i]=!collapsed[i];render();break
+    case 'collapse':
+    case 'toggleFlowTree':{
+      clearTimeout(sidebarCloseTimer)
+      const toggled=action==='collapse'?collapsed:expandedWorkflows
+      if(toggled.has(id))toggled.delete(id)
+      else toggled.add(id)
+      renderSidebar(flowPath(active))
+      $('sidebar').querySelector(`[data-do="${action}"][data-id="${CSS.escape(id)}"]`)?.focus({preventScroll:true})
+      save()
+      break
+    }
     case 'openFlow':switchFlow(data.flows.find(f=>f.id===id),true);break
     case 'ancestor':returnToFlow(id);break
     case 'newSubflow':createSubflow(n,i);break
@@ -1793,7 +1830,7 @@ function handle(action,id,context=null){
     case 'snap':snapshots();break
     case 'restore':restore(id);break
     case 'storageError':showSaveError();break
-    case 'backupProject':exportFile(tr('DevFlow-工程备份.json'),storedProject());break
+    case 'backupProject':exportFile(tr('DevFlow-工程备份.json'),storedProject(data,true));break
     case 'publish':publish();break
     case 'export':exportFile(active.name+'.json',JSON.stringify(exportWorkflowTree(),null,2));break
     case 'import':modal.close();$('loadFile').click();break
@@ -1876,6 +1913,16 @@ function showMenu(event,items,label){
   buttons[0].focus({preventScroll:true})
 }
 $('sidebar').addEventListener('contextmenu',event=>{
+  const group=event.target.closest('.group')?.querySelector('[data-do="editCategory"]')
+  if(group){
+    event.preventDefault()
+    const id=group.dataset.id
+    hideCanvasMenu()
+    return showMenu(event,[
+      button('editCategory',icon('Settings2')+tr('编辑组别'),'',id),
+      button('deleteCategory',icon('Trash2')+tr('删除组别'),'danger',id)
+    ],tr('工作流组别'))
+  }
   const entry=event.target.closest('.flow-entry')?.querySelector('[data-do="openFlow"]')
   if(!entry)return
   event.preventDefault()
@@ -1887,7 +1934,7 @@ $('sidebar').addEventListener('contextmenu',event=>{
   const id=entry.dataset.id
   showMenu(event,[
     button('renameFlow',icon('FilePenLine')+tr('重命名'),'',id),
-    button('archive',icon('Archive')+tr('归档'),'',id),
+    data.flows.find(flow=>flow.id===id)?.parent?'':button('archive',icon('Archive')+tr('归档'),'',id),
     '<hr>',button('deleteFlow',icon('Trash2')+tr('删除'),'danger',id)
   ],tr('工作流操作'))
 })

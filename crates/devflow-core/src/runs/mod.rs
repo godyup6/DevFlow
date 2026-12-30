@@ -332,6 +332,8 @@ fn runs(
          ORDER BY rowid DESC LIMIT 1),
         (SELECT json_object('requestId',id,'status',status,'provider',provider,'threadId',thread,
           'permission',payload->'$.permission','policy',payload->'$.policy','decision',payload->'$.decision',
+          'previousRequestId',payload->>'$.previousRequestId','followupDepth',payload->>'$.followupDepth',
+          'canRemember',payload->'$.canRemember','canTakeover',payload->'$.canTakeover',
           'deadline',payload->>'$.deadline','requiresVerifier',payload->'$.requiresVerifier','executor',payload->'$.executor',
           'lastHeartbeat',payload->>'$.lastHeartbeat','networkDenied',payload->'$.networkDenied',
           'error',CASE WHEN received_at IS NULL THEN delivery->>'$.error' END,

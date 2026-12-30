@@ -111,6 +111,32 @@ private struct Journal: Codable {
 
 private typealias Handler = @convention(c) (UnsafePointer<CChar>) -> Void
 
+// The app icon's three layers, drawn without the tile so AppKit can tint the
+// mark against the menu bar, including the selected state.
+private let statusIcon: NSImage = {
+    let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+        let layers = NSBezierPath()
+        layers.lineWidth = 1.6
+        layers.lineJoinStyle = .round
+        layers.lineCapStyle = .round
+        layers.move(to: NSPoint(x: 9, y: 1.5))
+        layers.line(to: NSPoint(x: 16.5, y: 5))
+        layers.line(to: NSPoint(x: 9, y: 8.5))
+        layers.line(to: NSPoint(x: 1.5, y: 5))
+        layers.close()
+        for y: CGFloat in [9, 13] {
+            layers.move(to: NSPoint(x: 1.5, y: y))
+            layers.line(to: NSPoint(x: 9, y: y + 3.5))
+            layers.line(to: NSPoint(x: 16.5, y: y))
+        }
+        NSColor.black.setStroke()
+        layers.stroke()
+        return true
+    }
+    image.isTemplate = true
+    return image
+}()
+
 private final class MenuPanel: NSPanel {
     var onDismiss: (() -> Void)?
 
@@ -118,7 +144,12 @@ private final class MenuPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { onDismiss?() }
     override func resignKey() {
         super.resignKey()
-        onDismiss?()
+        guard onDismiss != nil else { return }
+        // Let the status item handle its own click before reacting to the key change.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isKeyWindow else { return }
+            self.onDismiss?()
+        }
     }
 }
 
@@ -149,8 +180,8 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
         }
         configureMenuTracking()
         if let button = item.button {
-            button.imagePosition = .imageLeading
-            button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+            button.image = statusIcon
+            button.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         }
         updateIcon()
         if packaged && Bundle.main.bundleIdentifier != nil {
@@ -170,6 +201,7 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
         #endif
         item.button?.target = self
         item.button?.action = #selector(toggle)
+        item.button?.sendAction(on: .leftMouseDown)
     }
 
     var pending: Int { flows.flatMap(\.tasks).filter(\.attention).count }
@@ -198,17 +230,18 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
 
     private func updateIcon() {
         guard let button = item.button else { return }
-        let symbol = error != nil ? "exclamationmark.triangle" :
-            pending > 0 ? "exclamationmark.circle.fill" :
-            !openFlows.isEmpty ? "play.circle.fill" : unread > 0 ? "bell.badge" : "point.3.connected.trianglepath.dotted"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DevFlow")
-            ?? NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: "DevFlow")
-        image?.isTemplate = true
-        button.image = image
-        let count = pending > 0 ? pending : openFlows.count
-        button.title = count > 0 ? " " + String(count) : ""
-        button.toolTip = error.map(text) ?? String(format: text("DevFlow\n%d 个工作流 · %d 项待处理 · %d 条未读通知"), openFlows.count, pending, unread)
+        let activeCount = openFlows.count
+        let pendingCount = pending
+        let unreadCount = unread
+        let count = [pendingCount, activeCount, unreadCount].first { $0 > 0 }
+        let title = count.map { String($0) } ?? ""
+        if button.title != title {
+            button.title = title
+        }
+        button.imagePosition = count == nil ? .imageOnly : .imageLeading
+        button.toolTip = error.map(text) ?? String(format: text("DevFlow\n%d 个工作流 · %d 项待处理 · %d 条未读通知"), activeCount, pendingCount, unreadCount)
         button.setAccessibilityLabel(text("DevFlow 工作流状态"))
+        button.setAccessibilityHelp(button.toolTip)
     }
 
     func matchAppearance(_ mode: UInt8) {
@@ -327,18 +360,18 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
         checkAuthorization(request: false)
     }
 
-    private func dismissPanel() {
+    func dismissPanel() {
+        hidePanel()
         #if compiler(>=6.4)
-        if #available(macOS 27.0, *), let session = item.expandedInterfaceSession {
-            session.cancel() // AppKit calls statusItemDidEndExpandedInterfaceSession.
-            return
+        if #available(macOS 27.0, *) {
+            item.expandedInterfaceSession?.cancel()
         }
         #endif
-        hidePanel()
     }
 
     private func hidePanel() {
-        // orderOut can itself cause resignKey.
+        // Closing locally can also trigger AppKit's session-end callback.
+        guard panel?.onDismiss != nil else { return }
         panel?.onDismiss = nil
         if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
@@ -366,11 +399,13 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
             }
             return event
         }
-        // Older systems and the app shortcut open the panel outside menu bar tracking.
-        if !menuTracking {
-            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
-                self?.dismissPanel()
-            }
+        let openedAt = ProcessInfo.processInfo.systemUptime
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            guard let self, event.timestamp > openedAt else { return }
+            // While AppKit tracks the system-hosted item, its second press may
+            // arrive only here. A shortcut-opened panel still gets the normal toggle.
+            if !menuTracking && self.item.button?.window?.frame.contains(NSEvent.mouseLocation) == true { return }
+            self.dismissPanel()
         }
     }
 
@@ -477,14 +512,19 @@ private struct PanelContent: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 17, weight: .semibold))
+                Image(nsImage: statusIcon)
                 Text("DevFlow").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .help(model.text("刷新工作流状态"))
                 Button { model.open() } label: { Label(model.text("打开主窗口"), systemImage: "arrow.up.right.square") }
                     .padding(.leading, 9)
+                Button { model.dismissPanel() } label: {
+                    Image(systemName: "xmark").frame(width: 22, height: 22).contentShape(Rectangle())
+                }
+                .help(model.text("关闭"))
+                .accessibilityLabel(model.text("关闭"))
+                .keyboardShortcut(.cancelAction)
             }.buttonStyle(.plain).padding(.bottom, 14)
             HStack(spacing: 4) {
                 tabButton(0, model.text("工作流"), visible.count)

@@ -15,6 +15,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProjectConfig {
+    pub workflow_categories: Vec<crate::WorkflowCategory>,
     pub source_policy: crate::SourcePolicy,
     pub max_concurrency: u8,
     pub max_per_provider: u8,
@@ -104,6 +105,7 @@ impl AgentConfig {
 impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
+            workflow_categories: crate::categories::defaults(),
             icon: "Box".into(),
             source_policy: Default::default(),
             max_concurrency: 4,
@@ -148,6 +150,7 @@ impl ProjectConfig {
         let mut merged = serde_json::to_value(&*self)?;
         merged.as_object_mut().unwrap().extend(changes.clone());
         let mut updated: Self = serde_json::from_value(merged)?;
+        crate::categories::normalize(&mut updated.workflow_categories)?;
         if updated.max_concurrency == 0 || updated.max_per_provider == 0 {
             return Err(Error::invalid("并发额度需要大于零"));
         }
@@ -299,6 +302,10 @@ impl ProjectConfig {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 pub enum GroupChange {
+    Categories {
+        id: String,
+        changes: crate::CategoryChanges,
+    },
     Create {
         name: String,
         config: Option<Value>,
@@ -480,6 +487,7 @@ fn apply(
     check_revision(tx, expected)?;
     let mut active = current(tx)?;
     let mut report = Value::Null;
+    let mut moved = Vec::new();
     let mut stale = vec![];
     let mut changed = true;
     let id = match change {
@@ -559,11 +567,14 @@ fn apply(
             }
             id
         }
-        GroupChange::Update { ref id, .. } | GroupChange::Configure { ref id, .. } => {
+        GroupChange::Update { ref id, .. }
+        | GroupChange::Configure { ref id, .. }
+        | GroupChange::Categories { ref id, .. } => {
             let id = id.clone();
-            let (name, config) = match change {
-                GroupChange::Update { name, config, .. } => (name, config),
-                _ => (None, None),
+            let (name, config, categories) = match change {
+                GroupChange::Update { name, config, .. } => (name, config, None),
+                GroupChange::Categories { changes, .. } => (None, None, Some(changes)),
+                _ => (None, None, None),
             };
             let info = details(tx, &id)?;
             if !info["archivedAt"].is_null() {
@@ -575,6 +586,12 @@ fn apply(
                 .trim();
             let key = available(tx, &id, name)?;
             let mut settings: ProjectConfig = serde_json::from_value(info["config"].clone())?;
+            let previous_categories = settings.workflow_categories.clone();
+            let categories_only = categories.is_some();
+            let move_to = categories
+                .map(|patch| patch.apply(&mut settings))
+                .transpose()?
+                .flatten();
             if let Some(patch) = config {
                 settings.merge(patch)?
             }
@@ -585,12 +602,19 @@ fn apply(
             let new_config = json!(settings);
             changed = info["name"] != name || info["config"] != new_config;
             if changed {
+                moved = crate::categories::move_removed(
+                    tx,
+                    &id,
+                    &previous_categories,
+                    &settings.workflow_categories,
+                    move_to.as_deref(),
+                )?;
                 tx.execute(
                     "UPDATE project_groups SET name_key=?, metadata=json_set(metadata,'$.project',?),
                         config=? WHERE id=?",
                     params![key, name, new_config.to_string(), id],
                 )?;
-                if info["config"] != new_config {
+                if !categories_only && info["config"] != new_config {
                     stale = crate::runs::invalidate_group(tx, &id, Some(&settings))?;
                 }
             }
@@ -610,7 +634,8 @@ fn apply(
     }
     Ok(
         json!({"requestId":request_id,"revision":expected+u64::from(changed && !preview),"changed":changed,
-        "dryRun":preview,"currentId":active,"group":details(tx,&id)?,"staleRuns":stale,"discovery":report}),
+        "dryRun":preview,"currentId":active,"group":details(tx,&id)?,"staleRuns":stale,
+        "movedWorkflows":moved,"discovery":report}),
     )
 }
 

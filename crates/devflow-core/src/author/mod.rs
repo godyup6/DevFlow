@@ -121,7 +121,7 @@ impl Change {
     ) -> Result<&'static str> {
         Ok(match self {
             Self::Workflow(config) => {
-                config.apply(graph)?;
+                config.apply(graph, defaults)?;
                 "更新工作流配置"
             }
             Self::AddNode(mut input) => {
@@ -318,12 +318,16 @@ pub(crate) fn describe_nodes(graph: &Graph) -> Value {
     )
 }
 
-fn describe_creation(result: &mut Value, flows: &[Workflow], maps: Vec<Value>) -> Result<()> {
+fn describe_creation(
+    result: &mut Value,
+    flows: &[Workflow],
+    maps: Vec<Value>,
+    batch: bool,
+) -> Result<()> {
     let mut graphs = flows.iter().zip(maps);
-    let Some((_, ids)) = graphs.next() else {
-        return Ok(());
-    };
-    result["nodeIds"] = ids;
+    if !batch && let Some((_, ids)) = graphs.next() {
+        result["nodeIds"] = ids;
+    }
     let mut children = vec![];
     let mut incomplete = vec![];
     for (flow, ids) in graphs {
@@ -332,12 +336,18 @@ fn describe_creation(result: &mut Value, flows: &[Workflow], maps: Vec<Value>) -
         if validation["complete"] != true {
             incomplete.push(json!({"name":graph.name,"workflow":graph.id,"validation":validation}));
         }
-        children.push(json!({
-            "workflow":graph.id, "parent":graph.parent, "name":graph.name,
-            "nodeIds":ids, "nodes":describe_nodes(graph), "edges":graph.edges,
-            "platforms":graph.platforms, "roles":graph.roles, "sourcePolicy":graph.source_policy,
-            "validation":validation
-        }));
+        let mut child = if batch {
+            // The desktop needs the actual plans, checks and dependency graph.
+            serde_json::to_value(graph)?
+        } else {
+            json!({
+                "workflow":graph.id, "parent":graph.parent, "name":graph.name,
+                "nodeIds":ids, "nodes":describe_nodes(graph), "edges":graph.edges,
+                "platforms":graph.platforms, "roles":graph.roles, "sourcePolicy":graph.source_policy
+            })
+        };
+        child["validation"] = validation;
+        children.push(child);
     }
     if !children.is_empty() {
         result["subflows"] = Value::Array(children);
@@ -386,6 +396,7 @@ pub(crate) fn apply_edit(
     let replan = matches!(edit, Edit::Replan { .. });
     let batch = replan || matches!(edit, Edit::Batch { .. });
     let mut agent_change = None;
+    let first_created = project.flows.len();
     let mut maps = Vec::new();
     let (edit, binding) = match edit {
         Edit::GenerateBound {
@@ -408,7 +419,7 @@ pub(crate) fn apply_edit(
             }
             let before = serde_json::to_value(&flow.draft)?;
             if let Some(config) = config {
-                config.apply(&mut flow.draft)?;
+                config.apply(&mut flow.draft, &defaults)?;
             }
             if flow.main_agent != session {
                 agent_change = Some(
@@ -431,8 +442,11 @@ pub(crate) fn apply_edit(
             if graph.archived_at.is_some() {
                 return Err(Error::invalid("请先恢复已归档的工作流"));
             }
+            if !replan {
+                batch::validate_session_proposal(tx, request_id, graph, &defaults, &operations)?;
+            }
             let before = serde_json::to_value(&*graph)?;
-            batch::apply(graph, &defaults, id, operations)?;
+            let children = batch::apply(graph, &defaults, id, operations, !replan)?;
             if replan {
                 graph.topology()?;
                 for change in report::diff(&before, graph)? {
@@ -448,6 +462,28 @@ pub(crate) fn apply_edit(
                         }
                     }
                     graph.verify_dependents(id, |_, _| true)?;
+                }
+            } else if !children.is_empty() {
+                // Resolve after all removals and edits. A position captured at
+                // AddNode time may refer to a different task in the final graph.
+                graph.normalize(project.images.len())?;
+                let original = Graph::deserialize(&before)?;
+                let snapshot = Snapshot {
+                    id: id.to_string(),
+                    name: format!("编排前 · {}", original.name),
+                    time: time.clone(),
+                    body: original,
+                    subflows: project.snapshot_children(&workflow),
+                };
+                project.flows[index].snapshots.insert(0, snapshot);
+                for (node_id, child) in children {
+                    let position = project.flows[index]
+                        .draft
+                        .nodes
+                        .iter()
+                        .position(|node| node.id == node_id)
+                        .ok_or_else(|| Error::invalid("找不到父任务，请先处理该任务的子工作流"))?;
+                    child.attach(&mut project, &defaults, index, position, &mut maps)?;
                 }
             }
             (index, before, "应用 Agent 编排")
@@ -521,14 +557,24 @@ pub(crate) fn apply_edit(
                     (name.trim().to_owned(), None, "保存工作流快照")
                 }
                 Edit::RestoreSnapshot { snapshot, .. } => {
-                    let restored = restore_snapshot(&project, index, &snapshot)?;
-                    let children = flow
+                    let mut restored = restore_snapshot(&project, index, &snapshot)?;
+                    let mut children = flow
                         .snapshots
                         .iter()
                         .find(|s| s.id == snapshot)
                         .ok_or(Error::Stale)?
                         .subflows
                         .clone();
+                    for graph in std::iter::once(&mut restored).chain(&mut children) {
+                        if defaults.check_category(graph.category_id()).is_err() {
+                            graph.category_id = project
+                                .flows
+                                .iter()
+                                .find(|f| f.draft.id == graph.id)
+                                .map(|f| f.draft.category_id().to_owned())
+                                .or_else(|| Some("ungrouped".into()));
+                        }
+                    }
                     let name = format!("恢复前 · {}", flow.draft.name);
                     let now = tx.query_row("SELECT unixepoch() * 1000", [], |r| r.get(0))?;
                     project.restore_children(workflow, children, now)?;
@@ -659,7 +705,10 @@ pub(crate) fn apply_edit(
     }
     graph.history.insert(0, record.clone());
     let owner = graph.parent.clone();
-    for child in project.flows[index..].iter_mut().take(maps.len()).skip(1) {
+    // Do not include the wall-clock history entry in confirmation comparisons.
+    let created = &mut project.flows[first_created..first_created + maps.len()];
+    describe_creation(&mut result, created, maps, batch)?;
+    for child in created.iter_mut().skip(usize::from(!batch)) {
         child.draft.history.insert(
             0,
             Record {
@@ -669,7 +718,6 @@ pub(crate) fn apply_edit(
             },
         );
     }
-    describe_creation(&mut result, &project.flows[index..], maps)?;
     if result["changes"].as_array().is_some_and(|changes| {
         changes
             .iter()
@@ -742,7 +790,7 @@ impl Store {
         project.normalize()?;
         let validation = report::validate(&project.flows[index].draft)?;
         let mut result = json!({"revision":revision, "validation":validation});
-        describe_creation(&mut result, &project.flows[index..], maps)?;
+        describe_creation(&mut result, &project.flows[index..], maps, false)?;
         Ok(result)
     }
 

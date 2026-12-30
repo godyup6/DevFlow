@@ -31,6 +31,7 @@ impl Store {
             "stage":"planning","revision":workspace.revision,"projectId":workspace.project,
             "project":workspace.name,"directories":workspace.scope,"discovery":workspace.scan,
             "defaultAgent":workspace.config.default_agent,"checks":workspace.config.checks,
+            "workflowCategories":workspace.config.workflow_categories,
             "sourcePolicy":workspace.config.source_policy,
             "platforms":workspace.config.platforms,"roles":workspace.config.roles(),
             "bindings":workspace.config.bindings.iter().filter(|b|workspace.scope.get(&b.platform)
@@ -133,6 +134,7 @@ impl Store {
                 "project": workspace.name, "projectCreated": workspace.project.is_none(),
                 "configurationChanged": group["changed"], "directories": workspace.scope,
                 "workflow": id, "name": name, "enhancement": "swarm", "mode": "auto",
+                "planning":graph.planning(&workspace.config),
                 "sourcePolicy":graph.source_policy.unwrap_or(workspace.config.source_policy),
                 "nativeProvider":super::collaboration::native_provider(tx,id)?,
                 "revision": if preview {workspace.revision} else {revision},

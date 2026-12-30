@@ -23,6 +23,13 @@ pub struct Target {
 
 #[derive(Subcommand)]
 pub enum Groups {
+    /// 批量配置工作流组别和任务划分规则，--input 接收 JSON 文件或 - 标准输入
+    Categories {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// 列出项目组、当前项目组 ID 和修订号
     List {
         #[arg(long)]
@@ -83,6 +90,20 @@ fn config(path: Option<PathBuf>) -> Result<Option<Value>> {
 impl Groups {
     pub fn execute(self, store: &mut Store) -> Result<Value> {
         let (write, change) = match self {
+            Self::Categories { target, input } => {
+                let changes = if input.as_os_str() == "-" {
+                    serde_json::from_reader(std::io::stdin().lock())?
+                } else {
+                    serde_json::from_slice(&fs::read(input)?)?
+                };
+                (
+                    target.write,
+                    GroupChange::Categories {
+                        id: target.id,
+                        changes,
+                    },
+                )
+            }
             Self::List { all } => {
                 let mut list = store.groups()?;
                 if !all && let Some(groups) = list["groups"].as_array_mut() {

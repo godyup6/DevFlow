@@ -1,6 +1,6 @@
 use crate::{failure, logs::Logs, provider, working_directory};
 use devflow_core::i18n::agent_text as text;
-use devflow_core::{Action, AgentSession, Error, Ownership, Result, Store};
+use devflow_core::{Action, AgentSession, AssistanceRequest, Error, Ownership, Result, Store};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, TryLockError},
@@ -123,6 +123,7 @@ fn prompt(store: &Store, row: &Value) -> Result<String> {
         let mut fresh = json!({"handoff":row["handoff"]});
         fresh["reportProtocol"] = context["reportProtocol"].take();
         fresh["inbox"] = context["inbox"].take();
+        fresh["planning"] = context["planning"].take();
         if context["checkpoint"].is_object() {
             fresh["checkpoint"] = context["checkpoint"].take();
         }
@@ -170,14 +171,14 @@ fn prompt(store: &Store, row: &Value) -> Result<String> {
         && input["context"]["subflow"].is_null()
     {
         text(
-            r#" 若在动手前发现需要分工，可改为仅返回 {"status":"split","subflow":{"nodes":[{"key":"core","name":"任务名","solution":"实现范围","checks":["具体验收条件"]}]}}。每次拆分 1 至 10 项，依赖写 dependsOn 数组，使用同图 key。仅拆分当前任务，沿用父级开发范围。优先直接完成简单任务。"#,
+            r#" 若在动手前发现需要分工，可改为仅返回 {"status":"split","subflow":{"nodes":[{"key":"core","name":"任务名","solution":"实现范围","checks":["具体验收条件"]}]}}。每次拆分 1 至 10 项，依赖写 dependsOn 数组，使用同图 key。仅拆分当前任务，沿用父级开发范围。划分子任务和依赖时遵循 planning.rule，规则只用于任务划分。优先直接完成简单任务。若拆分，建议每层保留一个「汇总验收与交付」任务，计入 10 项上限。可复用已有最终验收或唯一任务。用 dependsOn 将本图所有并行分支末项接到它，写明实际联调检查、各分支证据和剩余风险，由它向父任务提供一份结论。"#,
         )
     } else {
         ""
     };
     let permission = if route["assistance"].is_object() {
         text(
-            r#" 遇到宿主权限限制（含浏览器无法启动、网络或设备访问受限）且需要协助时，停止临时进程、保留改动，优先返回 {"status":"permission_request","permission":{"operation":"browser_test","reason":"填写真实错误","checkpoint":"已完成的工作、产物与剩余步骤","workingDirectory":"本次开发或公共目录的实际绝对路径","command":["实际命令","参数"],"capabilities":["browser_launch"],"expectedArtifacts":["预期证据"]}}。联网用 network。不要包含凭据。普通测试失败按常规报告处理。若输入含 assistanceResults，核对其中的检查点与代执行证据，只继续未完成事项，在最终报告中保留证据和文件。禁止重复请求已完成的操作。"#,
+            r#" 遇到宿主权限限制（含浏览器无法启动、网络或设备访问受限）且需要协助时，停止临时进程、保留改动，优先返回 {"status":"permission_request","permission":{"operation":"browser_test","reason":"填写真实错误","checkpoint":"已完成的工作、产物与剩余步骤","workingDirectory":"本次开发或公共目录的实际绝对路径","command":["实际命令","参数"],"capabilities":["browser_launch"],"expectedArtifacts":["预期证据"]}}。联网用 network，并填写 networkScope，按实际用途选择 local（本机通信）、dependencies（依赖下载）、external（外网访问）、upload（上传发布）。依赖安装用 dependency_install。离线缓存缺失或 HTTPS 被阻止时填写实际需要的下载命令和范围，遵守节点禁网设置。不要包含凭据。普通测试失败按常规报告处理。若输入含 assistanceResults，核对其中的检查点与代执行证据，只继续未完成事项，在最终报告中保留证据和文件。禁止重复请求已完成的操作。"#,
         )
     } else {
         ""
@@ -627,7 +628,14 @@ fn needs_permission_report(report: &Value) -> bool {
     if report["status"] != "failed" {
         return false;
     }
-    let detail = format!("{} {}", report["summary"], report["next"]).to_lowercase();
+    if AssistanceRequest::network_blocked(report) {
+        return true;
+    }
+    let detail = format!(
+        "{} {} {}",
+        report["summary"], report["next"], report["evidence"]
+    )
+    .to_lowercase();
     if report["failureKind"] != "environment"
         && (report["failureKind"].is_string()
             || ![
@@ -673,15 +681,25 @@ fn environment_failure(reason: &str) -> Value {
 // Only the supervisor waits. The completed CLI process and its pipes have
 // already been dropped. Keep the lease and resource locks across this pause.
 fn wait_for_assistance(store: &mut Store, control: &mut Control, ticket: Value) -> Result<Value> {
-    let id = ticket["requestId"].as_str().ok_or(Error::Stale)?;
+    let mut id = ticket["requestId"].as_str().ok_or(Error::Stale)?.to_owned();
     let start = Instant::now();
     if ticket["status"] == "created" {
-        let _ = crate::session::deliver(store, &std::env::current_exe()?, id);
+        let _ = crate::session::deliver(store, &std::env::current_exe()?, &id);
     }
     loop {
-        let ticket = store.assistance_detail(id)?;
+        let ticket = store.assistance_detail(&id)?;
         if control.parent.interrupted() {
             return Err(Error::Occupied);
+        }
+        if ticket["status"] == "superseded" && ticket["result"]["mode"] == "followup" {
+            let next = store
+                .assistance_wait(control.run, control.owner)?
+                .ok_or(Error::LostLease)?;
+            id = next["requestId"].as_str().ok_or(Error::Stale)?.to_owned();
+            if next["status"] == "created" {
+                let _ = crate::session::deliver(store, &std::env::current_exe()?, &id);
+            }
+            continue;
         }
         if ticket["endedAt"].is_number()
             && (ticket["status"] != "completed"
@@ -902,21 +920,26 @@ fn execute(
                 row["execution"]["sessionId"] = json!(id);
             }
             let requested = if permission_failure {
-                Err(Error::AssistanceInput(
-                    "检测到权限阻塞，请根据上一轮实际受阻操作补充 permission_request".into(),
-                ))
+                if row["input"]["context"]["node"]["taskNetwork"] == "deny"
+                    && AssistanceRequest::network_blocked(&answer)
+                {
+                    break answer;
+                }
+                AssistanceRequest::from_network_failure(&answer).ok_or_else(|| {
+                    Error::AssistanceInput(
+                        "检测到权限阻塞，请根据上一轮实际受阻操作补充 permission_request".into(),
+                    )
+                })
             } else {
-                serde_json::from_value(answer["permission"].take())
-                    .map_err(|_| {
-                        Error::AssistanceInput(
-                            "请核对 permission 字段，command 和 capabilities 需要使用字符串数组"
-                                .into(),
-                        )
-                    })
-                    .and_then(|request| {
-                        store.request_assistance(&Uuid::new_v4().to_string(), run, owner, request)
-                    })
-            };
+                serde_json::from_value(answer["permission"].take()).map_err(|_| {
+                    Error::AssistanceInput(
+                        "请核对 permission 字段，command 和 capabilities 需要使用字符串数组".into(),
+                    )
+                })
+            }
+            .and_then(|request| {
+                store.request_assistance(&Uuid::new_v4().to_string(), run, owner, request)
+            });
             match requested {
                 Ok(ticket) => ticket,
                 Err(Error::AssistanceInput(reason))

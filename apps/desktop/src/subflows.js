@@ -3,12 +3,16 @@
 const expandedSubflows = new Set()
 
 function exportWorkflowTree(){
-  const root={...snapshotOf(),version:1}
+  function exportGraph(graph){
+    const category=flowCategory(graph)
+    return {...graph,version:1,categoryId:category.id,categoryRule:category.rule}
+  }
+  const root=exportGraph(snapshotOf())
   delete root.parent
   const descendants=data.flows.filter(flow=>flow!==active&&flowPath(flow).includes(active))
   if(descendants.length){
     descendants.sort((a,b)=>flowPath(a).length-flowPath(b).length)
-    root.subflows=descendants.map(({snapshots,mainAgent,...graph})=>({...graph,version:1}))
+    root.subflows=descendants.map(({snapshots,mainAgent,...graph})=>exportGraph(graph))
     if(active.parent)root.maxSubflowDepth=flowPath(active)[0].maxSubflowDepth??3
   }
   return root

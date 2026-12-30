@@ -20,19 +20,20 @@
 
 ## 2. 由你生成可交付的任务图
 
-根据代码和实际目标生成 [工作流 JSON](authoring.md)，保存到项目外的临时文件。业务需求按实现方案拆解，技术需求按模块和架构拆解。每张自主编排图 1 至 10 个任务，独立分支并行，有输入依赖才连线。共享接口先定义契约，多个分支完成后安排必要的集成验证。以可核查的功能、测试命令或产物作为每项的 `checks`，按项目要求填 `skills` 和 [证据规则](acceptance.md)。举例使用同一个 Web 工程，实际选择来自扫描结果。
+根据代码和实际目标生成 [工作流 JSON](authoring.md)，保存到项目外的临时文件。从发现结果的 `workflowCategories` 选取实际组别，使用它的 `rule` 或工作流独立设置的 `splitRule` 划分任务。示例中的 `business` 替换为实际组别 ID。运行中拆分按 `run context` 的 `planning.rule` 执行。每张自主编排图 1 至 10 个任务，独立分支并行，有输入依赖才连线。共享接口先定义契约，多个分支完成后安排必要的集成验证。以可核查的功能、测试命令或产物作为每项的 `checks`，按项目要求填 `skills` 和 [证据规则](acceptance.md)。举例使用同一个 Web 工程，实际选择来自扫描结果。
 
 ```json
 {
   "name": "列表筛选与导出",
-  "type": "business",
+  "categoryId": "business",
   "platforms": ["web"],
   "nodes": [
     {"key":"filter","name":"筛选","solution":"按状态过滤列表并支持清空条件","checks":["多状态筛选和重置测试通过"]},
     {"key":"export","name":"导出","solution":"集成 CSV 生成与下载","checks":["空列表和含引号字段测试通过"],
      "subflow":{"name":"CSV 导出","nodes":[
        {"key":"encode","name":"生成 CSV","solution":"按输入行转义字段","checks":["含逗号和双引号的值可回读"]},
-       {"key":"download","name":"下载","solution":"将编码结果写入下载文件","dependsOn":["encode"],"checks":["下载文件内容与输入一致"]}
+       {"key":"download","name":"下载","solution":"按约定的字节流接口保存文件","checks":["测试字节流原样写入下载文件"]},
+       {"key":"finish","name":"汇总验收与交付","dependsOn":["encode","download"],"solution":"下载 CSV 并回读，比对输入，汇总两个分支的测试证据与剩余风险","checks":["带逗号和引号的字段回读一致","交付报告列出两个分支的验收证据"]}
      ]}},
     {"key":"join","name":"联调","solution":"将过滤结果传给导出入口","dependsOn":["filter","export"],"checks":["导出内容与筛选结果一致","项目构建通过"]}
   ]
@@ -96,7 +97,8 @@
 ```json
 {"status":"split","subflow":{"nodes":[
   {"key":"api","name":"接口","solution":"实现查询接口","checks":["查询测试通过"]},
-  {"key":"view","name":"列表","solution":"接入查询接口","dependsOn":["api"],"checks":["列表用例通过"]}
+  {"key":"view","name":"列表","solution":"按约定的数据模型实现列表","checks":["列表用例通过"]},
+  {"key":"finish","name":"汇总验收与交付","solution":"联调查询接口与列表，汇总两个分支的证据和剩余风险","dependsOn":["api","view"],"checks":["分页与空列表联调通过","两个分支的证据齐备"]}
 ]}}
 ```
 
@@ -109,10 +111,10 @@
 
 核对预览的 `changes`、`staleRuns` 和 `wouldQueue`。提交后保存子工作流 ID `workflow`、`nodeIds`、`runs` 和 `coordination`。原开发租约已失效，立即停止写入父工作区。Git 集成时系统会读取拆分时保存的父级改动和子任务验收结果。普通目录沿用现有开发目录。
 
-等待期间用回执中的 `coordination.attempt` 和 `coordination.generation` 调整直属子图，使用最新工程修订号及新请求 ID。以下示例在已有任务之后追加一个检查节点，依赖使用该子图已有节点 ID。同一批新增节点之间可用 key。支持 `AddNode`、`UpdateNode`、`Connect`、`Disconnect`、`AddPlan` 和草稿候选方案的 `UpdatePlan`。
+等待期间用回执中的 `coordination.attempt` 和 `coordination.generation` 调整直属子图，使用最新工程修订号及新请求 ID。按[子工作流收尾规范](authoring.md#子工作流收尾规范)优先复用已有收尾任务，用 `Connect` 补齐新分支到它的依赖。以下示例适用于缺少收尾任务的子图，依赖使用该子图已有节点 ID。同一批新增节点之间可用 key。支持 `AddNode`、`UpdateNode`、`Connect`、`Disconnect`、`AddPlan` 和草稿候选方案的 `UpdatePlan`。
 
 ```json
-{"operations":[{"AddNode":{"key":"integration","name":"联调","solution":"校验接口与列表","checks":["联调用例通过"],"dependsOn":["已有节点 ID"]}}]}
+{"operations":[{"AddNode":{"key":"finish","name":"汇总验收与交付","solution":"联调接口与列表并汇总证据和风险","checks":["联调用例通过","两个分支的证据齐备"],"dependsOn":["接口节点 ID","列表节点 ID"]}}]}
 ```
 
 ```sh

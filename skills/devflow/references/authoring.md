@@ -20,6 +20,20 @@
 
 正式创建后回执的 `workflow` 即子工作流 ID，可用于独立编排、绑定总 Agent、运行和查询。运行前核对父任务上游与 `workflow status`。普通模式下从子图启动需要的任务，Git 子任务验收通过时应用到本地目标分支。父级集成验收前核对 `run context` 的 `subflow.tasks` 中的运行 ID、摘要、文件和改动行。子任务上下文的 `ancestors` 按从近到远排列。父级快照会包含子工作流，恢复时新增加的分支单独归档。整树归档和恢复从根工作流操作。
 
+### 子工作流收尾规范
+
+建议每层子图有一个负责汇总验收与交付的末项。以用户要求和当前划分规则为准，局部编辑只处理指定范围。
+
+1. 保留并行关系。找出各分支没有下游的任务，优先把已有最终联调或验收任务用作收尾，单任务子图可由该任务兼任。新增时把各末项的同图 key 填入 `dependsOn`。复用时仅补齐缺少的依赖，避免自连、重复连线和环路。
+2. 预览时确认每个分支都能沿依赖到达收尾任务。多端任务按实际开发目标检查覆盖情况。Swarm 自主拆分时收尾任务计入每图 10 项上限。
+3. 各任务按原流程提交证据，阻塞、冲突和决策立即上报。收尾任务执行具体联调检查，汇总各分支的产物、证据、风险和遗留事项。缺少必要证据时注明缺口，按实际结果提交。子图全部通过后，由 DevFlow 将结果交给父任务做集成验收，避免逐项发送整图完成消息。
+
+例如，同一子图中的 `encode` 和 `download` 两个独立分支可以这样汇合。
+
+```json
+{"key":"finish","name":"汇总验收与交付","dependsOn":["encode","download"],"solution":"下载 CSV 并回读，比对输入，汇总两个分支的测试证据与剩余风险","checks":["带逗号和引号的字段回读一致","交付报告列出两个分支的验收证据"]}
+```
+
 ## 总 Agent 会话
 
 创建工作流时，如果环境中能唯一识别 `CODEX_THREAD_ID` 或 `CLAUDE_CODE_SESSION_ID`，CLI 会自动登记创建会话。若需明确来源，创建命令和 `workflow agent bind` 均支持 `--provider`、`--session-id`、`--cwd`、`--session-source cli|desktop`。也可用 `--log-path` 读取本机原生日志中的会话 ID。创建时加 `--no-bind` 可跳过绑定。预览、提交、重试需保持相同的会话和目录参数。
@@ -39,7 +53,7 @@
 ```json
 {
   "name": "纸月笔记改版",
-  "type": "business",
+  "categoryId": "business",
   "mode": "manual",
   "platforms": ["android", "ios", "ohos"],
   "roles": ["仅参考", "仅参考", "开发"],
@@ -84,7 +98,9 @@
 "$df" workflow generate --input "$file" --revision "$revision" --request-id "$id"
 ```
 
-- `type` 取 `business` 或 `technical`，`mode` 取 `manual`、`semi` 或 `auto`。`roles` 按 `platforms` 的目标 ID 顺序取「开发」「仅参考」「跳过」，至少一个开发端。缺省为业务需求、手动模式，目标和角色沿用 `project get` 返回的 `group.config.platforms` 和 `group.roles`。若新建时显式指定了与项目组不同的目标列表，省略角色时全部参与开发。`workflow get` 中类型和模式分别以从 0 开始的序号存储。
+- `categoryId` 使用 `project get` 的 `group.config.workflowCategories` 中的 ID 或 `ungrouped`。示例中的 `business` 仅在该组别仍存在时适用。新根工作流默认首组，空列表时为未分组。子工作流默认沿用父级的组别与独立规则。兼容旧参数 `type`，与 `categoryId` 二选一。
+- `splitRule` 可单独设置任务划分规则，留空恢复沿用组别。CLI 对应 `--category` 和 `--split-rule`。已有工作流以 `workflow get` 的 `planning.id`、`planning.name`、`planning.rule` 为准。配置组别见[一键配置组别](categories.md)。
+- `mode` 取 `manual`、`semi` 或 `auto`。`roles` 按 `platforms` 的目标 ID 顺序取「开发」「仅参考」「跳过」，至少一个开发端。缺省为手动模式，目标和角色沿用 `project get` 返回的 `group.config.platforms` 和 `group.roles`。若新建时显式指定了与项目组不同的目标列表，省略角色时全部参与开发。`workflow get` 中模式以从 0 开始的序号存储。
 - 每个节点的 `key` 在所属工作流内唯一。`dependsOn` 填同图上游 key，也可在同图用 `"edges":[["fields","notes"]]` 指定依赖。每条边只声明一次。可以先引用后定义，循环、悬空和重复依赖会使整次操作失败。
 - `{"key":"pending"}` 创建空白任务。具有名称、实现方案和至少一项验收规则时自动初始化方案 A。节点创建时继承 `group.config.defaultAgent` 和 `checks`。显式指定 `agent` 可覆盖工程设置及默认值。`checks` 支持自定义文本。`icon` 可用 FileSearch、Image、Share2、MessageSquareText、FlaskConical、Layers、Box、Database、Code2、Heart、LayoutGrid、Workflow。
 - `goal` 说明要达成的结果，留空时使用节点名称。`requirements` 保存需求说明和边界，`materials` 是参考资料文本数组，可填文档、路径、链接或说明。所有方案共用这三项、开发范围和验收规则。初始 `solution` 与后续方案 `description` 记录各自的实现。资料仅引用已有内容。
@@ -98,7 +114,7 @@
 以下命令独立使用。`file` 指向该命令所需的 JSON，`node`、`plan`、`from`、`to` 使用实际 ID。每次写入先加 `--dry-run` 核对变化。
 
 ```sh
-"$df" workflow create --name "网络层改造" --type technical --platforms web,api --roles "开发,仅参考" --revision "$revision" --request-id "$id"
+"$df" workflow create --name "网络层改造" --category technical --platforms web,api --roles "开发,仅参考" --revision "$revision" --request-id "$id"
 "$df" workflow update --id "$workflow" --name "网络层升级" --mode semi --revision "$revision" --request-id "$id"
 "$df" workflow archive --id "$workflow" --revision "$revision" --request-id "$id"
 "$df" workflow restore --id "$workflow" --name "恢复后的名称" --revision "$revision" --request-id "$id"

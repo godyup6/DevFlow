@@ -228,6 +228,7 @@ impl Store {
             }
             workflows.push(
                 json!({"workflow":graph.id,"name":graph.name,"parent":graph.parent,
+                "planning":report["planning"],
                 "coordination":coordination,
                 "sourcePolicy":report["sourcePolicy"],
                 "mainAgent":flow.main_agent.as_ref().map(|a|&a.provider),

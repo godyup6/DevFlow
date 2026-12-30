@@ -40,6 +40,10 @@ pub(crate) struct Update {
     source_root: Option<PathBuf>,
     pub old: String,
     pub new: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot: Option<String>,
+    #[serde(flatten)]
+    delivery: Option<repo::Delivery>,
     pub files: Vec<Value>,
     pub directories: Vec<PathBuf>,
     pub recheck: bool,
@@ -61,6 +65,27 @@ pub(crate) struct Integration {
 
 fn string(value: &Value) -> Result<&str> {
     value.as_str().ok_or(Error::Stale)
+}
+
+fn subject(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn delivery_message(request: &Value, row: &Value) -> Result<String> {
+    if let Some(message) = request["commitMessage"].as_str() {
+        return Ok(message.to_owned());
+    }
+    // Reports predating this field could contain arbitrary extension data.
+    if let Some(message) = row["result"]["commitMessage"].as_str()
+        && let Ok(message) = crate::runs::report::commit_message(message, string(&row["run"])?)
+    {
+        return Ok(message);
+    }
+    Ok(format!(
+        "[{}] {}",
+        string(&row["platform"])?,
+        subject(string(&row["nodeName"])?)
+    ))
 }
 
 impl Integration {
@@ -185,6 +210,7 @@ impl Store {
         let mut actual = vec![];
         let automatic = request["autoSubmit"].is_string();
         let previous = IntegrationCheck::from_row(row)?;
+        let message = delivery_message(&request, row)?;
         for archive in archives {
             let checkout = archive.checkout;
             let root = &checkout.repository;
@@ -214,21 +240,36 @@ impl Store {
             actual.extend_from_slice(&files);
             let (old, stage) = staging::destination(&self.0, row, &checkout)?;
             let recheck = old != checkout.base;
-            let (new, files) = if !recheck {
-                (archive.commit, files)
+            let target_tree = if !recheck {
+                tree
             } else if checkout.base == archive.commit {
-                (old.clone(), vec![])
+                repo::git(root, &["rev-parse", &format!("{old}^{{tree}}")])?
             } else {
-                let merged = repo::merge(root, &old, &checkout.base, &archive.commit)?;
-                // commit-tree includes a timestamp. Apply the exact tested commit when
-                // its base and the independently recomputed merge tree still match.
-                let new = if let Some(trial) = previous.find(root).filter(|t| t.old == old) {
-                    trial.checked_commit(&merged)?
-                } else {
-                    repo::commit(root, &old, &merged, &format!("DevFlow {run} · 验收集成"))?
-                };
-                let files = diff::files(root, &old, &new, &checkout.directories)?;
-                (new, files)
+                repo::merge(root, &old, &checkout.base, &archive.commit)?
+            };
+            let checked = previous
+                .find(root)
+                .filter(|t| t.old == old)
+                .map(|trial| trial.checked_commit(&target_tree))
+                .transpose()?;
+            // Child tasks advance only a private integration ref. The root
+            // publishes the accepted tree as a single commit on the target.
+            let (new, delivery) = if stage.is_none() {
+                repo::deliver(root, &old, &target_tree, &message, checked.as_deref())?
+            } else if !recheck {
+                (archive.commit.clone(), None)
+            } else if let Some(id) = checked {
+                (id, None)
+            } else {
+                (
+                    repo::snapshot(root, &old, &target_tree, "DevFlow · 子工作流集成")?,
+                    None,
+                )
+            };
+            let files = if recheck {
+                diff::files(root, &old, &new, &checkout.directories)?
+            } else {
+                files
             };
             if recheck && !preview && !automatic && !verified.contains(&old) {
                 return Err(Error::invalid(format!(
@@ -244,6 +285,8 @@ impl Store {
                 incoming: checkout.incoming,
                 old,
                 new,
+                snapshot: Some(archive.commit),
+                delivery,
                 files,
                 directories: checkout.directories,
                 recheck,
@@ -251,6 +294,12 @@ impl Store {
         }
         if json!(actual) != row["result"]["files"] {
             return Err(Error::invalid("实际代码与验收清单不一致"));
+        }
+        if request["commitMessage"].is_string() && change.updates.iter().all(|u| u.stage.is_some())
+        {
+            return Err(Error::invalid(
+                "子任务仅合入临时引用，请在根任务验收时设置提交说明",
+            ));
         }
         self.apply_git(lock, id, request, preview, change)
     }
@@ -392,6 +441,8 @@ impl Store {
                             source_root: None,
                             new: old.clone(),
                             old,
+                            snapshot: None,
+                            delivery: None,
                             files: vec![],
                             directories: allowed,
                             recheck: false,
@@ -410,12 +461,7 @@ impl Store {
                     }
                     repo::ancestor(root, &step.new, &update.old)?;
                     let tree = repo::merge(root, &update.new, &step.new, &step.old)?;
-                    update.new = repo::commit(
-                        root,
-                        &update.old,
-                        &tree,
-                        &format!("DevFlow · 回退 {} 到方案 {}", change.node, change.to_plan),
-                    )?;
+                    update.new = repo::snapshot(root, &update.old, &tree, "DevFlow · 回退试集成")?;
                 }
             }
             cursor = (prior.from_plan, prior.from_run);
@@ -429,7 +475,21 @@ impl Store {
             ));
         }
         change.to_run = cursor.1;
+        let message = format!(
+            "revert({}): {} → {}",
+            rollback.platform.name(),
+            subject(&node.name),
+            subject(&target.title)
+        );
         for mut update in updates.into_values() {
+            if update.stage.is_none() && update.old != update.new {
+                let tree = repo::git(
+                    &update.repository,
+                    &["rev-parse", &format!("{}^{{tree}}", update.new)],
+                )?;
+                (update.new, update.delivery) =
+                    repo::deliver(&update.repository, &update.old, &tree, &message, None)?;
+            }
             update.files = diff::files(
                 &update.repository,
                 &update.old,

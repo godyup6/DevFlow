@@ -876,6 +876,127 @@ fn nested_stages_promote_one_level_and_rollback_only_the_consumed_delta() {
 }
 
 #[test]
+fn delivery_uses_reviewed_message_and_configured_identity_without_publishing_the_snapshot() {
+    let (cli, repo) = setup();
+    let (run, lease, work) = claim(&cli, "2");
+    assert!(
+        lease["reportProtocol"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("commitMessage")
+    );
+    fs::write(work.join("old.kt"), "updated\n").unwrap();
+    git(&repo, &["config", "user.email", ""]);
+    let submit = |message: Value, error: Option<&str>| {
+        let report = cli.input(json!({"status":"completed","summary":"更新笔记","evidence":["已测试"],"commitMessage":message}));
+        cli.call(
+            &[
+                "task",
+                "submit",
+                "--attempt",
+                lease["attempt"].as_str().unwrap(),
+                "--generation",
+                "1",
+                "--input",
+                &report,
+                "--request-id",
+                "deliver",
+            ],
+            error,
+        )
+    };
+    for value in [
+        json!(false),
+        json!("  "),
+        json!("bad\0title"),
+        json!(format!("DevFlow {run} · 方案快照")),
+    ] {
+        submit(value, Some("invalid_input"));
+    }
+    let suggestion = "feat(notes): 展示笔记网格";
+    assert_eq!(submit(json!(suggestion), None)["status"], "review");
+    let request = accept(&run, "2", "apply");
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let error = cli.call(&request, Some("invalid_input"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("git config user.email")
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    let row = cli.db().run(&run).unwrap();
+    assert_eq!(row["status"], "review");
+    let archive = &row["result"]["git"][0];
+    let snapshot = archive["commit"].as_str().unwrap();
+    assert_eq!(
+        git(
+            &repo,
+            &["rev-parse", archive["reference"].as_str().unwrap()]
+        ),
+        snapshot
+    );
+    git(&repo, &["config", "user.email", "author@example.invalid"]);
+    git(&repo, &["config", "committer.name", "Integrator"]);
+    git(&repo, &["config", "committer.email", "ci@example.invalid"]);
+    let preview = cli.run(&[request.as_slice(), &["--dry-run"]].concat());
+    assert_eq!(preview["git"][0]["commitMessage"], suggestion);
+    assert_eq!(preview["git"][0]["snapshot"], snapshot);
+    assert_ne!(preview["git"][0]["new"], snapshot);
+    let message = "feat(notes): 调整笔记网格\n\n保留列表模式";
+    let edited = [request.as_slice(), &["--commit-message", message]].concat();
+    let preview = cli.run(&[edited.as_slice(), &["--dry-run"]].concat());
+    assert_eq!(preview["git"][0]["commitMessage"], message);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    let result = cli.run(&edited);
+    assert_eq!(result, cli.run(&edited));
+    cli.call(&request, Some("request_mismatch"));
+    let delivery = &result["git"][0];
+    assert_eq!(delivery["snapshot"], snapshot);
+    assert_eq!(delivery["author"], "DevFlow test <author@example.invalid>");
+    assert_eq!(delivery["committer"], "Integrator <ci@example.invalid>");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%an <%ae>"]),
+        delivery["author"]
+    );
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%cn <%ce>"]),
+        delivery["committer"]
+    );
+    assert_eq!(git(&repo, &["log", "-1", "--format=%B"]), message);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD^"]), head);
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD^{tree}"]),
+        git(&repo, &["rev-parse", &format!("{snapshot}^{{tree}}")])
+    );
+    let applied = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(applied, delivery["new"]);
+    assert_eq!(
+        cli.db().git_commit("flow", &applied).unwrap()["commitMessage"],
+        message
+    );
+    let row = cli.db().run(&run).unwrap();
+    assert_eq!(row["review"]["git"][0], *delivery);
+    assert_eq!(row["result"]["git"][0], *archive);
+    assert_eq!(row["result"]["commitMessage"], suggestion);
+}
+
+#[test]
+fn acceptance_without_changes_needs_no_identity_or_empty_commit() {
+    let (cli, repo) = setup();
+    let (run, lease, _) = claim(&cli, "2");
+    git(&repo, &["config", "user.name", ""]);
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    submit(&cli, &lease);
+    let result = cli.run(&accept(&run, "2", "accept"));
+    assert_eq!(result["status"], "accepted");
+    assert_eq!(result["git"][0]["old"], head);
+    assert_eq!(result["git"][0]["new"], head);
+    assert!(result["git"][0].get("commitMessage").is_none());
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
 fn git_approval_and_repeated_rollback_only_change_the_chosen_platform() {
     let (cli, repo) = setup();
     let file = repo.join("mobile/笔记 列表.ets");
@@ -911,6 +1032,11 @@ fn git_approval_and_repeated_rollback_only_change_the_chosen_platform() {
     );
     assert_eq!(fs::read_to_string(&file).unwrap(), "start\nA\nend\n");
     let approved = cli.run(&request);
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s"]), "[ohos] 笔记列表");
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%ae"]),
+        "tests@example.invalid"
+    );
     assert_eq!(approved["verifyNodes"], json!(["test"]));
     assert_eq!(cli.run(&request), approved);
     let details = cli.db().run(&run).unwrap();
@@ -950,6 +1076,14 @@ fn git_approval_and_repeated_rollback_only_change_the_chosen_platform() {
     git(&repo, &["commit", "-qm", "unrelated"]);
     let request = rollback("a", "4", "restore");
     let restored = cli.run(&request);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s"]),
+        "revert(ohos): 笔记列表 → A"
+    );
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%ce"]),
+        "tests@example.invalid"
+    );
     assert_eq!(cli.run(&request), restored);
     assert_eq!(fs::read_to_string(&file).unwrap(), "start\nA\nend\n");
     assert_eq!(
@@ -994,6 +1128,13 @@ fn approval_rechecks_submitted_files_and_requires_verification_after_target_move
     assert_eq!(preview["git"][0]["files"][0]["kind"], "deleted");
     let head = git(&repo, &["rev-parse", "HEAD"]);
     cli.run(&[request.as_slice(), &["--verified-head", &head]].concat());
+    assert_eq!(git(&repo, &["log", "-1", "--format=%s"]), "[ohos] 笔记列表");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD^"]), head);
+    let trial = preview["git"][0]["new"].as_str().unwrap();
+    assert_eq!(
+        git(&repo, &["rev-parse", "HEAD^{tree}"]),
+        git(&repo, &["rev-parse", &format!("{trial}^{{tree}}")])
+    );
     assert!(repo.join("unrelated").is_file());
     let result = cli.db().run(&run).unwrap();
     let snapshot = result["codeLinks"][0]["snapshot"].as_str().unwrap();
@@ -1052,10 +1193,9 @@ fn automatic_recheck_tracks_the_latest_target_and_replays_once() {
         git(&repo, &["commit", "-qm", name]);
         git(&repo, &["rev-parse", "HEAD"])
     };
-    let passed = json!({"status":"completed","summary":"通过","checks":[
+    let passed = json!({"status":"completed","summary":"通过","commitMessage":"QA","checks":[
         {"name":"回归","status":"passed","summary":"验收通过"}]});
-    let developed =
-        json!({"status":"completed","summary":"已开发","integrationCheck":{"round":40}});
+    let developed = json!({"status":"completed","summary":"已开发","commitMessage":"feat(notes): 增加网格模式","integrationCheck":{"round":40}});
     post(&first, developed, "develop", None);
     let verify = take("verify");
     let tip = advance("one.txt");
@@ -1105,6 +1245,14 @@ fn automatic_recheck_tracks_the_latest_target_and_replays_once() {
     assert_eq!(accepted["status"], "accepted", "{accepted}");
     assert_eq!(post(&last, passed, "confirmed", None), accepted);
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), trial["new"]);
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%s"]),
+        "feat(notes): 增加网格模式"
+    );
+    assert_eq!(
+        git(&repo, &["log", "-1", "--format=%ce"]),
+        "tests@example.invalid"
+    );
     assert_eq!(git(&repo, &["rev-list", "--count", "HEAD"]), "4");
     assert_eq!(db.run(&run).unwrap()["generation"], 4);
 }

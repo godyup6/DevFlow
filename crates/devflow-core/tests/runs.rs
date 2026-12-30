@@ -1889,6 +1889,10 @@ fn nested_subflows_follow_platform_switches_and_pin_the_entire_release() {
         Err(Error::Stale)
     ));
     let new_release = db.publish("flow", db.revision().unwrap()).unwrap();
+    let mut state = db.read().unwrap();
+    state.project.flows[2].draft.category_id = Some("ungrouped".into());
+    state.project.flows[2].draft.split_rule = Some("按接口拆分".into());
+    db.save(state.revision, state.project).unwrap();
     let root = Start {
         revision: new_release.snapshot.body.published.into(),
         ..root
@@ -2280,6 +2284,130 @@ fn assistance_is_bound_to_the_checkout_and_separate_from_independent_review() {
         db.request_assistance("conflict", run, &verifier, request("test", "web"))
             .is_err()
     );
+}
+
+#[test]
+fn workflow_grants_require_success_and_match_across_runs_until_revoked() {
+    use devflow_core::{AgentSession, AssistanceAction::*, SessionIdentity, author::Edit};
+    let (dir, mut db, workflow, _) = scoped_workflow();
+    let thread = "094a3d4b-4c91-41fa-9739-1c3b272cb337";
+    let actor = SessionIdentity::from(thread);
+    let main = AgentSession {
+        provider: "codex".into(),
+        source: "desktop".into(),
+        session_id: thread.into(),
+        cwd: dir.path().to_string_lossy().into_owned(),
+        log_path: None,
+        summary: None,
+    };
+    db.edit(
+        3,
+        "lead",
+        Edit::Agent {
+            workflow: workflow.clone(),
+            session: Some(main),
+            config: None,
+        },
+        false,
+    )
+    .unwrap();
+    let jobs = db
+        .run_workflow("start", &workflow, 4, true, &[], "")
+        .unwrap();
+    let run = jobs["runs"][0]["run"].as_str().unwrap();
+    let owner = own(&mut db, run);
+    let request = |arg: &str, folder: &str, scope: &str| {
+        serde_json::from_value(json!({
+        "operation":"dependency_install","reason":"EPERM","checkpoint":"已检查","command":["tool",arg],
+        "networkScope":scope,"workingDirectory":dir.path().join(folder).canonicalize().unwrap()
+    })).unwrap()
+    };
+    db.request_assistance(
+        "grant",
+        run,
+        &owner,
+        request("install", "web", "dependencies"),
+    )
+    .unwrap();
+    db.session_claim("grant", thread, None).unwrap();
+    let remember = || ApproveWorkflow {
+        note: "已核实命令".into(),
+    };
+    assert!(
+        db.decide_assistance("grant", Some(&actor), remember())
+            .is_err()
+    );
+    db.decide_assistance("grant", None, remember()).unwrap();
+    db.session_claim("grant", thread, None).unwrap();
+    db.decide_assistance("grant", Some(&actor), Claim).unwrap();
+    assert!(db.assistance_grants(&workflow).unwrap().is_empty());
+    let done = |arg: &str| Submit {
+        report: json!({"status":"completed","summary":"完成",
+        "executedCommand":["tool",arg],"networkUsed":true,"evidence":["已核实"]}),
+    };
+    assert!(
+        db.decide_assistance("grant", Some(&actor), done("changed"))
+            .is_err()
+    );
+    db.decide_assistance("grant", Some(&actor), done("install"))
+        .unwrap();
+    assert_eq!(db.assistance_grants(&workflow).unwrap().len(), 1);
+    db.task("submit", &owner, complete()).unwrap();
+    let clients = review(&mut db, run, true);
+    finish_scoped_run(&mut db, &clients["next"]);
+    let last = finish_scoped_run(&mut db, &clients["additionalNext"][0]);
+    let run = last["next"]["run"].as_str().unwrap();
+    let owner = serde_json::from_value(db.claim("last", run, "Codex").unwrap()).unwrap();
+    std::fs::create_dir(dir.path().join("web/sub")).unwrap();
+    for (id, arg, folder, scope) in [
+        ("different-command", "update", "web", "dependencies"),
+        ("different-dir", "install", "web/sub", "dependencies"),
+        ("different-purpose", "install", "web", "external"),
+    ] {
+        let ticket = db
+            .request_assistance(id, run, &owner, request(arg, folder, scope))
+            .unwrap();
+        assert!(ticket["payload"]["decision"].is_null());
+        db.decide_assistance(
+            id,
+            None,
+            Background {
+                note: "保持现状".into(),
+            },
+        )
+        .unwrap();
+    }
+    let reuse = db
+        .request_assistance(
+            "reuse",
+            run,
+            &owner,
+            request("install", "web", "dependencies"),
+        )
+        .unwrap();
+    assert_eq!(reuse["payload"]["decision"]["grantId"], "grant");
+    db.session_claim("reuse", thread, None).unwrap();
+    db.revoke_assistance_grant(&workflow, "grant").unwrap();
+    assert!(db.assistance_grants(&workflow).unwrap().is_empty());
+    assert_eq!(db.assistance_detail("reuse").unwrap()["status"], "user");
+    assert!(db.decide_assistance("reuse", Some(&actor), Claim).is_err());
+    db.decide_assistance(
+        "reuse",
+        None,
+        Background {
+            note: "按原权限".into(),
+        },
+    )
+    .unwrap();
+    let fresh = db
+        .request_assistance(
+            "fresh",
+            run,
+            &owner,
+            request("install", "web", "dependencies"),
+        )
+        .unwrap();
+    assert!(fresh["payload"]["decision"].is_null());
 }
 
 #[test]

@@ -105,6 +105,10 @@ pub struct Graph {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_rule: Option<String>,
     pub mode: u8,
     #[serde(default = "crate::platform::legacy")]
     pub platforms: Vec<crate::Platform>,
@@ -295,13 +299,24 @@ fn valid_image(image: &str) -> bool {
 
 impl Project {
     pub fn parse(json: &str) -> Result<Self> {
+        Self::parse_backup(json).map(|(project, _)| project)
+    }
+
+    pub(crate) fn parse_backup(json: &str) -> Result<(Self, Option<Vec<crate::WorkflowCategory>>)> {
         let mut value: Value = serde_json::from_str(json)?;
+        let mut catalog = None;
         if value["project"].is_object() {
+            if let Some(categories) = value
+                .get_mut("config")
+                .and_then(|c| c.get_mut("workflowCategories"))
+            {
+                catalog = Some(serde_json::from_value(categories.take())?);
+            }
             value = value["project"].take();
         }
         let mut project: Self = serde_json::from_value(value)?;
         project.normalize()?;
-        Ok(project)
+        Ok((project, catalog))
     }
 
     pub(crate) fn normalize(&mut self) -> Result<()> {
@@ -474,6 +489,18 @@ impl Graph {
     }
 
     pub(crate) fn normalize(&mut self, images: usize) -> Result<()> {
+        if self
+            .category_id
+            .as_deref()
+            .is_some_and(|id| !crate::categories::valid_id(id))
+        {
+            return Err(Error::invalid(
+                "工作流组别不存在，请核对当前项目组的组别 ID",
+            ));
+        }
+        if let Some(rule) = &self.split_rule {
+            crate::categories::check_rule(rule)?;
+        }
         if self.max_concurrency == Some(0) || self.max_per_provider == Some(0) {
             return Err(Error::invalid("并发额度需要大于零"));
         }

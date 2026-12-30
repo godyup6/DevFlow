@@ -516,10 +516,14 @@ fn queued_canvas_reply_is_fenced_and_restores_a_preview() {
     let recovered = cli.db().session_inbox(None).unwrap();
     assert_eq!(recovered[0]["result"]["operations"], result["operations"]);
     let proposal = json!({"requestId":"test-queue","workflow":flow,"revision":4,"operations":result["operations"]});
-    db.proposal(serde_json::from_value(proposal).unwrap(), None)
+    db.proposal(serde_json::from_value(proposal.clone()).unwrap(), None)
         .unwrap();
     db.dismiss_session_preview("test-queue").unwrap();
     assert!(db.session_inbox(None).unwrap().is_empty());
+    assert!(
+        db.proposal(serde_json::from_value(proposal).unwrap(), None)
+            .is_err()
+    );
     let mut second = args;
     second[9] = "test-cancel";
     cli.run(&second);
@@ -533,6 +537,173 @@ fn queued_canvas_reply_is_fenced_and_restores_a_preview() {
         db.latest_replies().unwrap()[&flow]["requestId"],
         "test-queue"
     );
+}
+
+#[test]
+fn composer_resolves_category_rules_and_rechecks_pending_replies() {
+    let (cli, flow) = setup("codex", "", 120);
+    queue_fixture(&cli);
+    bind_desktop(&cli, &flow);
+    let mut db = cli.db();
+    let group = db.read().unwrap().project.group_id;
+    let update = |rule: &str, revision: &str| {
+        let input = cli.input(json!({"upsert":[{"id":"business","name":"功能","rule":rule}]}));
+        cli.run(&[
+            "project",
+            "categories",
+            "--id",
+            &group,
+            "--input",
+            &input,
+            "--revision",
+            revision,
+            "--request-id",
+            revision,
+        ]);
+    };
+    update("先拆交互，再补验收", "4");
+    cli.run(&[
+        "session",
+        "send",
+        "--workflow",
+        &flow,
+        "--revision",
+        "5",
+        "--text",
+        "增加任务",
+        "--request-id",
+        "plan",
+    ]);
+    let request = db.session_claim("plan", SESSION, None).unwrap();
+    let context = &request["payload"]["context"];
+    assert_eq!(context["categoryId"], "business");
+    assert_eq!(context["type"], "功能");
+    assert_eq!(context["splitRule"], "先拆交互，再补验收");
+    update("按页面拆分", "5");
+    let reply = db
+        .session_reply(
+            "plan",
+            SESSION,
+            None,
+            json!({"reply":"任务","operations":[
+                {"AddNode":{"key":"extra","name":"第三项","solution":"开发"}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(reply["stale"], true);
+}
+
+#[test]
+fn parallel_plan_preview_survives_unrelated_edits_and_project_switches() {
+    use devflow_core::{GroupChange, author::Edit};
+    let (cli, flow) = setup("codex", "", 120);
+    queue_fixture(&cli);
+    bind_desktop(&cli, &flow);
+    let mut db = cli.db();
+    let group = db.read().unwrap().project.group_id;
+    let send = |id: &str, revision: u64| {
+        cli.run(&[
+            "session",
+            "send",
+            "--workflow",
+            &flow,
+            "--revision",
+            &revision.to_string(),
+            "--text",
+            "新增平行方案",
+            "--request-id",
+            id,
+        ]);
+        let request = cli.db().session_claim(id, SESSION, None).unwrap();
+        let node = &request["payload"]["context"]["nodes"][0];
+        json!({"reply":"新增候选","operations":[{"AddPlan":{
+            "node":node["id"],"input":{"title":"缓存","description":"缓存首屏",
+                "base":node["plans"][0]["id"],"targets":["android"]}
+        }}]})
+    };
+    let answer = send("candidate", 4);
+    let other = serde_json::from_value(json!({
+        "name":"另一个工作流",
+        "nodes":[{"key":"check","name":"检查","solution":"检查输出"}]
+    }))
+    .unwrap();
+    db.edit(4, "other-flow", Edit::Generate(other), false)
+        .unwrap();
+    let reply = db
+        .session_reply("candidate", SESSION, None, answer)
+        .unwrap();
+    assert!(reply.get("stale").is_none());
+    assert!(db.session_inbox(Some(SESSION)).unwrap().is_empty());
+    let request = |revision| devflow_core::author::Proposal {
+        request_id: "candidate".into(),
+        workflow: flow.clone(),
+        revision,
+        operations: serde_json::from_value(reply["operations"].clone()).unwrap(),
+    };
+    let first = db.proposal(request(5), None).unwrap();
+    db.change_group(
+        "away",
+        5,
+        GroupChange::Create {
+            name: "其他项目组".into(),
+            config: None,
+            activate: true,
+        },
+        false,
+    )
+    .unwrap();
+    assert!(db.session_inbox(None).unwrap().is_empty());
+    db.change_group("back", 6, GroupChange::Switch { id: group }, false)
+        .unwrap();
+    let mut db = cli.db();
+    let restored = db.session_inbox(None).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0]["result"], reply);
+    assert!(
+        db.proposal(request(5), Some(first["confirmation"].clone()))
+            .is_err()
+    );
+    assert!(
+        db.proposal(request(7), Some(first["confirmation"].clone()))
+            .is_err()
+    );
+    let mut tampered = request(7);
+    tampered.operations = vec![devflow_core::author::Change::DeleteNode(
+        reply["operations"][0]["AddPlan"]["node"]
+            .as_str()
+            .unwrap()
+            .into(),
+    )];
+    assert!(db.proposal(tampered, None).is_err());
+    let preview = db.proposal(request(7), None).unwrap();
+    assert_eq!(preview["changes"][0]["after"]["title"], "缓存");
+    assert_eq!(db.revision().unwrap(), 7);
+    let confirmation = Some(preview["confirmation"].clone());
+    let applied = db.proposal(request(7), confirmation.clone()).unwrap();
+    assert_eq!(db.proposal(request(7), confirmation).unwrap(), applied);
+    assert!(cli.db().session_inbox(None).unwrap().is_empty());
+
+    let answer = send("changed", 8);
+    let mut state = db.read().unwrap();
+    let target = state
+        .project
+        .flows
+        .iter_mut()
+        .find(|f| f.draft.id == flow)
+        .unwrap();
+    assert_eq!(target.draft.nodes[0].plans.len(), 2);
+    target.draft.nodes[0].name = "新目标".into();
+    db.save(8, state.project).unwrap();
+    let reply = db.session_reply("changed", SESSION, None, answer).unwrap();
+    assert_eq!(reply["stale"], true);
+    let proposal = devflow_core::author::Proposal {
+        request_id: "changed".into(),
+        workflow: flow,
+        revision: 9,
+        operations: serde_json::from_value(reply["operations"].clone()).unwrap(),
+    };
+    let error = db.proposal(proposal, None).unwrap_err();
+    assert!(error.to_string().contains("画布已更新"));
 }
 
 #[test]
@@ -2083,15 +2254,9 @@ fi"#).unwrap();
         for args in [
             vec!["init", "-b", "main", "-q"],
             vec!["add", marker],
-            vec![
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "commit",
-                "-qm",
-                "base",
-            ],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["commit", "-qm", "base"],
         ] {
             assert!(
                 std::process::Command::new("git")
@@ -2673,6 +2838,12 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
             grep -q 'assistanceCorrection' prompt || exit 5
             touch corrected
             echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"browser_test\",\"command\":[\"--password=private\"],\"reason\":\"EPERM\",\"checkpoint\":\"已完成编译\"}}"}}'
+        elif test "SCENARIO" = dependencies && ! test -f checkpoint; then
+            touch checkpoint
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"dependency_install\",\"command\":[\"tool\",\"install\"],\"reason\":\"EPERM\",\"checkpoint\":\"已核对锁文件\",\"capabilities\":[\"filesystem_write\"]}}"}}'
+        elif test "SCENARIO" = blocked && ! test -f checkpoint; then
+            touch checkpoint
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"failed\",\"failureKind\":\"environment\",\"summary\":\"依赖下载受限\",\"next\":\"恢复依赖\",\"permission\":{\"operation\":\"dependency_install\",\"command\":[\"tool\",\"install\"],\"reason\":\"network access denied\",\"checkpoint\":\"锁定依赖\"}}"}}'
         elif test "SCENARIO" = cache && ! test -f checkpoint; then
             touch checkpoint
             cache=$(sed -n 's/.*"cacheDir":"\([^"]*\)".*/\1/p' prompt | head -1)
@@ -2688,6 +2859,11 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
         fi
         echo '{"type":"turn.completed"}';;
     *) exit 1;;"#);
+    let script = if scenario == "legacy-network" {
+        script
+    } else {
+        script.replace(r#",\"network\""#, "")
+    };
     fs::write(tool, script.replace("SCENARIO", scenario)).unwrap();
     if isolated {
         let repo = cli.0.path().join("client");
@@ -2942,7 +3118,7 @@ fn assistance_takeover_replaces_the_lease() {
 
 #[test]
 fn assistance_network_is_limited_to_the_next_isolated_process() {
-    let (cli, run, id) = start_assistance(json!({"allowNetwork":true}), true);
+    let (cli, run, id) = assistance_scenario(json!({"allowNetwork":true}), true, "legacy-network");
     let mut db = cli.db();
     let before = db.run(&run).unwrap();
     assert_eq!(before["assistance"]["canNetwork"], true);
@@ -3112,6 +3288,224 @@ fn assistance_permission_failure_and_rejected_fields_get_bounded_corrections() {
         None,
         devflow_core::AssistanceAction::Reject {
             note: "停止".into(),
+        },
+    )
+    .unwrap();
+    wait(&cli, &run, "failed");
+}
+
+#[test]
+fn assistance_adds_a_dependency_review_and_recovers_only_the_child_after_restart() {
+    use devflow_core::AssistanceAction::*;
+    let (cli, run, id) = assistance_scenario(json!({"allowNetwork":true}), true, "dependencies");
+    let mut db = cli.db();
+    let actor = SESSION.into();
+    let before = db.run(&run).unwrap();
+    db.session_claim(&id, SESSION, None).unwrap();
+    db.decide_assistance(
+        &id,
+        Some(&actor),
+        Approve {
+            note: "仅本地写入".into(),
+        },
+    )
+    .unwrap();
+    db.decide_assistance(&id, Some(&actor), Claim).unwrap();
+    let failure = || Submit {
+        report: json!({"status":"failed","summary":"离线缓存缺失",
+        "networkUsed":false,"evidence":["fatal: transport 'https' not allowed"]}),
+    };
+    let next = db.decide_assistance(&id, Some(&actor), failure()).unwrap();
+    let child = next["requestId"].as_str().unwrap();
+    assert_ne!(child, id);
+    assert_eq!(next["payload"]["previousRequestId"], id);
+    assert_eq!(
+        next["payload"]["permission"]["networkScope"],
+        "dependencies"
+    );
+    assert_eq!(next["payload"]["canNetwork"], false);
+    assert_eq!(next["payload"]["permission"]["checkpoint"], "已核对锁文件");
+    assert_eq!(db.assistance_detail(&id).unwrap()["status"], "superseded");
+    assert!(db.decide_assistance(&id, Some(&actor), Heartbeat).is_err());
+    let replay = db.decide_assistance(&id, Some(&actor), failure()).unwrap();
+    assert_eq!(replay["requestId"], child);
+    assert_eq!(replay["replayed"], true);
+    db.session_claim(child, SESSION, None).unwrap();
+    assert!(
+        db.decide_assistance(
+            child,
+            Some(&actor),
+            Network {
+                note: "整进程".into()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        db.decide_assistance(
+            child,
+            Some(&actor),
+            Approve {
+                note: "自行批准".into()
+            }
+        )
+        .is_err()
+    );
+    db.decide_assistance(
+        child,
+        Some(&actor),
+        Escalate {
+            note: "需要下载锁定依赖".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        db.confirmation_preview(child, &BACKGROUND_THREAD.into())
+            .is_err()
+    );
+    let snapshot = db.confirmation_preview(child, &actor).unwrap();
+    let approval = || Approve {
+        note: "仅本次下载依赖".into(),
+    };
+    assert!(
+        db.decide_assistance(child, Some(&actor), approval())
+            .is_err()
+    );
+    let mut changed = snapshot.clone();
+    changed["payload"]["permission"]["command"] = json!(["other"]);
+    assert!(db.confirm_assistance(&changed, &actor, approval()).is_err());
+    let confirmed = db
+        .confirm_assistance(&snapshot, &actor, approval())
+        .unwrap();
+    assert_eq!(
+        confirmed["payload"]["decision"]["confirmedVia"],
+        "native_dialog"
+    );
+    assert!(
+        db.confirm_assistance(&snapshot, &actor, approval())
+            .is_err()
+    );
+    db.decide_assistance(child, Some(&actor), Claim).unwrap();
+    restart_assistance_worker(&cli, &run);
+    assert_eq!(db.run(&run).unwrap()["assistance"]["requestId"], child);
+    db.decide_assistance(child,Some(&actor),Submit{report:json!({"status":"completed",
+        "networkUsed":true,"networkScope":"dependencies","summary":"已下载","evidence":["锁文件一致"]})}).unwrap();
+    let after = wait(&cli, &run, "review");
+    assert_eq!(before["workspace"], after["workspace"]);
+    assert_eq!(before["generation"], after["generation"]);
+    let events = db.run_events(&run, 0).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "assistance_resumed")
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|e| e["kind"] == "process").count(), 2);
+}
+
+#[test]
+fn assistance_recovers_structured_failures_and_limits_explicit_extensions() {
+    use devflow_core::AssistanceAction::*;
+    let (cli, run, id) = assistance_scenario(
+        json!({"foregroundNetwork":["dependencies","local"],"allowNetwork":true}),
+        true,
+        "blocked",
+    );
+    let mut db = cli.db();
+    let actor = SESSION.into();
+    let main = |args: &[&str]| original_thread(&cli, SESSION, args);
+    let grant = |id: &str| {
+        main(&["session", "claim", "--request-id", id]);
+        main(&[
+            "permission",
+            "approve",
+            "--request-id",
+            id,
+            "--note",
+            "已检查范围",
+        ]);
+        main(&["task", "assist-claim", "--request-id", id]);
+    };
+    let request = |scope: &str| {
+        json!({"operation":"preview","reason":"需要新能力","checkpoint":"已完成依赖安装",
+        "command":["tool","preview"],"networkScope":scope})
+    };
+    let extend = |id: &str, scope: &str| {
+        let input = cli.input(request(scope));
+        main(&[
+            "permission",
+            "extend",
+            "--request-id",
+            id,
+            "--input",
+            &input,
+        ])
+    };
+    let ticket = db.assistance_detail(&id).unwrap();
+    assert_eq!(
+        ticket["payload"]["permission"]["networkScope"],
+        "dependencies"
+    );
+    assert_eq!(ticket["payload"]["canNetwork"], false);
+    grant(&id);
+    let next = extend(&id, "local");
+    let child = next["requestId"].as_str().unwrap();
+    assert_eq!(extend(&id, "local")["requestId"], child);
+    assert_eq!(next["payload"]["canNetwork"], false);
+    grant(child);
+    let upload = extend(child, "upload");
+    let final_id = upload["requestId"].as_str().unwrap();
+    assert_eq!(upload["payload"]["followupDepth"], 2);
+    assert_eq!(upload["payload"]["canRemember"], false);
+    assert_eq!(upload["payload"]["canNetwork"], false);
+    db.session_claim(final_id, SESSION, None).unwrap();
+    assert!(
+        db.decide_assistance(
+            final_id,
+            Some(&actor),
+            Approve {
+                note: "越权".into()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        db.decide_assistance(
+            final_id,
+            None,
+            ApproveWorkflow {
+                note: "记住".into()
+            }
+        )
+        .is_err()
+    );
+    db.decide_assistance(
+        final_id,
+        None,
+        Approve {
+            note: "单次".into(),
+        },
+    )
+    .unwrap();
+    db.session_claim(final_id, SESSION, None).unwrap();
+    db.decide_assistance(final_id, Some(&actor), Claim).unwrap();
+    assert!(
+        db.decide_assistance(
+            final_id,
+            Some(&actor),
+            Extend {
+                permission: serde_json::from_value(request("external")).unwrap()
+            }
+        )
+        .is_err()
+    );
+    db.decide_assistance(
+        final_id,
+        Some(&actor),
+        Submit {
+            report: json!({"status":"failed",
+        "summary":"普通测试失败","evidence":["断言不匹配"]}),
         },
     )
     .unwrap();

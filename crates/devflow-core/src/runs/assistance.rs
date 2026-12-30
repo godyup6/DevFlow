@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::{path::Path, sync::LazyLock};
 use uuid::Uuid;
 
+mod grants;
+mod recovery;
+
 // Only mask cache roots recorded by this supervisor for the current lease.
 // Keep the original command intact and scan all text outside those exact paths.
 fn cache_roots(db: &Connection, row: &Value) -> Result<Vec<String>> {
@@ -104,6 +107,15 @@ enum Scope {
     Task,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum NetworkScope {
+    Local,
+    Dependencies,
+    External,
+    Upload,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct AssistancePolicy {
@@ -112,6 +124,8 @@ pub struct AssistancePolicy {
     auto_resume: bool,
     remember: bool,
     allow_network: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    foreground_network: Vec<NetworkScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verification_session: Option<Box<AgentSession>>,
 }
@@ -124,6 +138,7 @@ impl Default for AssistancePolicy {
             auto_resume: true,
             remember: false,
             allow_network: false,
+            foreground_network: Vec::new(),
             verification_session: None,
         }
     }
@@ -131,6 +146,9 @@ impl Default for AssistancePolicy {
 
 impl AssistancePolicy {
     pub(crate) fn validate(&self) -> Result<()> {
+        if self.foreground_network.contains(&NetworkScope::Upload) {
+            return Err(Error::invalid("上传发布需要逐次由用户确认"));
+        }
         if let Some(session) = &self.verification_session {
             session.resume_command()?;
             if session.source != "desktop" || session.provider == "custom" {
@@ -152,6 +170,8 @@ pub struct AssistanceRequest {
     working_directory: Option<String>,
     #[serde(default)]
     capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_scope: Option<NetworkScope>,
     #[serde(default)]
     expected_artifacts: Vec<String>,
 }
@@ -160,11 +180,13 @@ pub struct AssistanceRequest {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistanceAction {
     Approve { note: String },
+    ApproveWorkflow { note: String },
     ApproveVerification { note: String, session: AgentSession },
     Background { note: String },
     Network { note: String },
     Reject { note: String },
     Escalate { note: String },
+    Extend { permission: AssistanceRequest },
     Claim,
     Heartbeat,
     Submit { report: Value },
@@ -236,6 +258,9 @@ fn resolve(
     row: &Value,
     mut request: AssistanceRequest,
 ) -> Result<AssistanceRequest> {
+    if request.network_scope.is_some() && !request.capabilities.iter().any(|c| c == "network") {
+        request.capabilities.push("network".into());
+    }
     if !text(&request.operation)
         || !text(&request.reason)
         || !text(&request.checkpoint)
@@ -458,6 +483,133 @@ fn close(
     )
 }
 
+fn open_ticket(
+    tx: &Transaction,
+    id: &str,
+    row: &Value,
+    owner: &Ownership,
+    permission: AssistanceRequest,
+    previous: Option<&Value>,
+) -> Result<()> {
+    let run = row["run"].as_str().ok_or(Error::Stale)?;
+    let mut payload = destination_for(tx, row)?;
+    if row["pendingListener"].is_string() {
+        return Err(Error::Occupied);
+    }
+    let policy: AssistancePolicy = serde_json::from_value(payload["policy"].clone())?;
+    let deadline: i64 = tx.query_row("SELECT unixepoch()+1800", [], |r| r.get(0))?;
+    payload["owner"] = json!(owner);
+    if row["execution"]["mode"] == "cli" {
+        payload["awaitingSupervisor"] = json!(true);
+        payload["backgroundSession"] = row["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|s| s["source"] == "cli" && s["generation"] == row["generation"])
+            .map(|s| s["sessionId"].clone())
+            .unwrap_or(Value::Null);
+        payload["cacheRoots"] = json!(cache_roots(tx, row)?);
+    }
+    payload["phase"] = row["phase"].clone();
+    payload["nodeName"] = row["nodeName"].clone();
+    payload["platform"] = row["platform"].clone();
+    payload["deadline"] = json!(deadline);
+    payload["artifactDir"] = row["artifactDir"].clone();
+    payload["permission"] = json!(permission);
+    payload["canNetwork"] = json!(
+        row["execution"]["mode"] == "cli"
+            && row["execution"]["provider"] == "codex"
+            && row["input"]["gitManaged"] == true
+            && row["execution"]["taskNetworkAccess"] == false
+            && row["input"]["context"]["node"]["taskNetwork"] != "deny"
+            && permission.capabilities.iter().any(|s| s == "network")
+            && matches!(
+                permission.network_scope,
+                None | Some(NetworkScope::External)
+            )
+    );
+    if let Some(parent) = previous {
+        payload["previousRequestId"] = parent["requestId"].clone();
+        payload["followupDepth"] =
+            json!(parent["payload"]["followupDepth"].as_u64().unwrap_or(0) + 1);
+        payload["rootCreatedAt"] = parent["payload"]
+            .get("rootCreatedAt")
+            .unwrap_or(&parent["createdAt"])
+            .clone();
+        payload["deadline"] =
+            json!(deadline.min(payload["rootCreatedAt"].as_i64().ok_or(Error::Stale)? + 14400));
+    }
+    let workflow = row["workflow"].as_str().ok_or(Error::Stale)?;
+    let network = permission.capabilities.iter().any(|c| c == "network");
+    payload["canTakeover"] = json!(can_take_over(row, policy.scope) && !network);
+    payload["networkDenied"] = json!(row["input"]["context"]["node"]["taskNetwork"] == "deny");
+    payload["canRemember"] = json!(grants::eligible(&payload));
+    let mut status = "created";
+    if policy.reviewer == Reviewer::User || payload["requiresVerifier"] == true {
+        status = "user";
+    }
+    if previous.is_none() && payload["canRemember"] == true && policy.remember {
+        let prior:Option<String>=tx.query_row("SELECT payload FROM session_requests WHERE run=? AND kind='permission'
+                AND status='completed' AND payload->>'$.owner.attempt'=? AND result->>'$.mode'='foreground'
+                ORDER BY rowid DESC LIMIT 1", params![run,owner.attempt],|r|r.get(0)).optional()?;
+        if let Some(raw) = prior {
+            let old: Value = serde_json::from_str(&raw)?;
+            if ["policy", "session", "binding", "phase"]
+                .iter()
+                .all(|k| old[*k] == payload[*k])
+                && [
+                    "operation",
+                    "networkScope",
+                    "workingDirectory",
+                    "command",
+                    "capabilities",
+                    "expectedArtifacts",
+                ]
+                .iter()
+                .all(|k| old["permission"][*k] == payload["permission"][*k])
+                && old["decision"]["grantId"].is_null()
+                && old["workflowGrant"].is_null()
+            {
+                payload["decision"] = old["decision"].clone();
+                status = "created";
+            }
+        }
+    }
+    requests::insert(tx, id, workflow, "permission", &payload, Some(row))?;
+    let item = requests::record(tx, id)?;
+    if payload["decision"].is_object()
+        && payload["decision"]["reviewer"]["hostScope"] != item["hostScope"]
+    {
+        payload["decision"] = Value::Null;
+        status = if policy.reviewer == Reviewer::User {
+            "user"
+        } else {
+            "created"
+        };
+    }
+    if payload["decision"].is_null()
+        && let Some(decision) = grants::matching(tx, row, &item)?
+    {
+        payload["decision"] = decision;
+        status = "created";
+    }
+    change(
+        tx,
+        &item,
+        status,
+        &payload,
+        &format!("申请协助 · {}", permission.operation),
+    )?;
+    event(
+        tx,
+        run,
+        "checkpoint",
+        &json!({"requestId":id,"summary":permission.checkpoint,"permission":permission}),
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub fn request_assistance(
         &mut self,
@@ -505,88 +657,7 @@ impl Store {
                 return Err(Error::invalid("CLI 任务须由执行器在后台进程退出后申请协助"));
             }
         }
-        let mut payload = destination_for(&tx, &row)?;
-        if row["pendingListener"].is_string() {
-            return Err(Error::Occupied);
-        }
-        let policy: AssistancePolicy = serde_json::from_value(payload["policy"].clone())?;
-        let deadline: i64 = tx.query_row("SELECT unixepoch()+1800", [], |r| r.get(0))?;
-        payload["owner"] = json!(owner);
-        if row["execution"]["mode"] == "cli" {
-            payload["awaitingSupervisor"] = json!(true);
-            payload["backgroundSession"] = row["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|s| s["source"] == "cli" && s["generation"] == row["generation"])
-                .map(|s| s["sessionId"].clone())
-                .unwrap_or(Value::Null);
-            payload["cacheRoots"] = json!(cache_roots(&tx, &row)?);
-        }
-        payload["phase"] = row["phase"].clone();
-        payload["nodeName"] = row["nodeName"].clone();
-        payload["platform"] = row["platform"].clone();
-        payload["deadline"] = json!(deadline);
-        payload["artifactDir"] = row["artifactDir"].clone();
-        payload["permission"] = json!(permission);
-        payload["canNetwork"] = json!(
-            row["execution"]["mode"] == "cli"
-                && row["execution"]["provider"] == "codex"
-                && row["input"]["gitManaged"] == true
-                && row["execution"]["taskNetworkAccess"] == false
-                && row["input"]["context"]["node"]["taskNetwork"] != "deny"
-                && permission.capabilities.iter().any(|s| s == "network")
-        );
-        let workflow = row["workflow"].as_str().ok_or(Error::Stale)?;
-        payload["canTakeover"] = json!(can_take_over(&row, policy.scope));
-        payload["networkDenied"] = json!(row["input"]["context"]["node"]["taskNetwork"] == "deny");
-        let mut status = "created";
-        if policy.reviewer == Reviewer::User || payload["requiresVerifier"] == true {
-            status = "user";
-        }
-        if row["phase"] != "verify"
-            && policy.remember
-            && matches!(policy.scope, Scope::Action | Scope::Stage)
-        {
-            let prior:Option<String>=tx.query_row("SELECT payload FROM session_requests WHERE run=? AND kind='permission'
-                AND status='completed' AND payload->>'$.owner.attempt'=? AND result->>'$.mode'='foreground'
-                ORDER BY rowid DESC LIMIT 1", params![run,owner.attempt],|r|r.get(0)).optional()?;
-            if let Some(raw) = prior {
-                let old: Value = serde_json::from_str(&raw)?;
-                if ["policy", "session", "binding", "phase"]
-                    .iter()
-                    .all(|k| old[*k] == payload[*k])
-                    && [
-                        "operation",
-                        "workingDirectory",
-                        "command",
-                        "capabilities",
-                        "expectedArtifacts",
-                    ]
-                    .iter()
-                    .all(|k| old["permission"][*k] == payload["permission"][*k])
-                {
-                    payload["decision"] = old["decision"].clone();
-                    status = "created";
-                }
-            }
-        }
-        requests::insert(&tx, id, workflow, "permission", &payload, Some(&row))?;
-        let item = requests::record(&tx, id)?;
-        change(
-            &tx,
-            &item,
-            status,
-            &payload,
-            &format!("申请协助 · {}", permission.operation),
-        )?;
-        event(
-            &tx,
-            run,
-            "checkpoint",
-            &json!({"requestId":id,"summary":permission.checkpoint,"permission":permission}),
-        )?;
+        open_ticket(&tx, id, &row, owner, permission, None)?;
         tx.commit()?;
         self.assistance_detail(id)
     }
@@ -789,13 +860,48 @@ fn take_over(tx: &Transaction, item: &Value, row: &Value, answer: &Value) -> Res
 }
 
 impl Store {
-    // A user decision can only be issued by the local desktop command. Agent
-    // commands require the live provider, native thread and environment.
+    // Read before displaying the native prompt. Never hold a database lock
+    // while waiting for the user. The write checks the snapshot again.
+    pub fn confirmation_preview(&self, id: &str, actor: &SessionIdentity) -> Result<Value> {
+        let tx = self.0.unchecked_transaction()?;
+        let item = requests::record(&tx, id)?;
+        actor.verify(&item)?;
+        check_pending(&tx, &item)?;
+        if item["status"] != "user"
+            || item["payload"]["decision"]["action"] != "escalate"
+            || item["payload"]["decision"]["source"] != "main"
+            || item["receivedAt"].is_null()
+        {
+            return Err(Error::invalid("仅原总会话可确认已转交用户的申请"));
+        }
+        Ok(item)
+    }
+
+    pub fn confirm_assistance(
+        &mut self,
+        snapshot: &Value,
+        actor: &SessionIdentity,
+        action: AssistanceAction,
+    ) -> Result<Value> {
+        let id = snapshot["requestId"].as_str().ok_or(Error::Stale)?;
+        self.decide_with_confirmation(id, Some(actor), action, Some(snapshot))
+    }
+
     pub fn decide_assistance(
         &mut self,
         id: &str,
         actor: Option<&SessionIdentity>,
         action: AssistanceAction,
+    ) -> Result<Value> {
+        self.decide_with_confirmation(id, actor, action, None)
+    }
+
+    fn decide_with_confirmation(
+        &mut self,
+        id: &str,
+        actor: Option<&SessionIdentity>,
+        action: AssistanceAction,
+        confirmed: Option<&Value>,
     ) -> Result<Value> {
         let tx = self
             .0
@@ -805,9 +911,26 @@ impl Store {
             return Err(Error::Stale);
         }
         let status = item["status"].as_str().ok_or(Error::Stale)?;
-        let user = actor.is_none();
+        let user = actor.is_none() || confirmed.is_some();
         if let Some(actor) = actor {
             actor.verify(&item)?;
+        }
+        if let Some(snapshot) = confirmed
+            && (snapshot != &item
+                || status != "user"
+                || item["payload"]["decision"]["action"] != "escalate"
+                || item["payload"]["decision"]["source"] != "main"
+                || item["receivedAt"].is_null()
+                || !matches!(
+                    action,
+                    AssistanceAction::Approve { .. }
+                        | AssistanceAction::ApproveWorkflow { .. }
+                        | AssistanceAction::Network { .. }
+                        | AssistanceAction::Reject { .. }
+                        | AssistanceAction::Background { .. }
+                ))
+        {
+            return Err(Error::Stale);
         }
         let mut answer = json!(action);
         answer["source"] = json!(if user {
@@ -817,6 +940,9 @@ impl Store {
         } else {
             "main"
         });
+        if confirmed.is_some() {
+            answer["confirmedVia"] = json!("native_dialog");
+        }
         if item["endedAt"].is_number() {
             let previous: Option<String> = tx.query_row(
                 "SELECT answer FROM session_requests WHERE id=?",
@@ -827,6 +953,10 @@ impl Store {
                 && matches!(action, AssistanceAction::Submit { .. })
                 && item["result"]["report"] == answer["report"]
                 && item["result"]["mode"] == "foreground";
+            if status == "superseded" && previous.as_deref() == Some(&answer.to_string()) {
+                let next = item["result"]["requestId"].as_str().ok_or(Error::Stale)?;
+                return Ok(json!({"requestId":next,"previousRequestId":id,"replayed":true}));
+            }
             if (previous.as_deref() == Some(&answer.to_string()) || submitted_before_resume)
                 && matches!(status, "completed" | "failed" | "rejected")
             {
@@ -847,6 +977,7 @@ impl Store {
         if matches!(
             action,
             AssistanceAction::Approve { .. }
+                | AssistanceAction::ApproveWorkflow { .. }
                 | AssistanceAction::ApproveVerification { .. }
                 | AssistanceAction::Claim
                 | AssistanceAction::Takeover
@@ -860,13 +991,20 @@ impl Store {
             ));
         }
         let approved = payload["decision"]["action"] == "approve";
+        let remember_workflow = matches!(action, AssistanceAction::ApproveWorkflow { .. });
+        if remember_workflow && (!user || !grants::eligible(&payload)) {
+            return Err(Error::invalid("此操作不支持工作流授权，请逐次确认"));
+        }
         let repeated_approval = approved
+            && remember_workflow == payload["workflowGrant"].is_object()
             && answer["source"] == payload["decision"]["source"]
             && answer["note"] == payload["decision"]["note"]
             && answer["session"] == payload["decision"]["session"]
             && matches!(
                 action,
-                AssistanceAction::Approve { .. } | AssistanceAction::ApproveVerification { .. }
+                AssistanceAction::Approve { .. }
+                    | AssistanceAction::ApproveWorkflow { .. }
+                    | AssistanceAction::ApproveVerification { .. }
             );
         if payload["decision"] == answer || repeated_approval {
             let mut receipt = item;
@@ -910,6 +1048,11 @@ impl Store {
         }
         let mut takeover = None;
         match action {
+            AssistanceAction::Extend { permission } if !user && status == "assisting" => {
+                let next = recovery::follow_up(&tx, &item, &row, &answer, permission)?;
+                tx.commit()?;
+                return Ok(next);
+            }
             AssistanceAction::Reject { note }
                 if ready || status == "approved" || !user && status == "received" =>
             {
@@ -949,9 +1092,27 @@ impl Store {
                 )?;
             }
             AssistanceAction::Approve { ref note }
+            | AssistanceAction::ApproveWorkflow { ref note }
             | AssistanceAction::ApproveVerification { ref note, .. }
                 if ready && !approved && policy.scope != Scope::Background =>
             {
+                if !user
+                    && payload["permission"]["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.contains(&json!("network")))
+                {
+                    let purpose: Option<NetworkScope> =
+                        serde_json::from_value(payload["permission"]["networkScope"].clone())?;
+                    if !purpose.is_some_and(|scope| {
+                        scope != NetworkScope::Upload && policy.foreground_network.contains(&scope)
+                    }) {
+                        return Err(Error::invalid("此联网用途需用户确认，请转交用户审批"));
+                    }
+                }
+                if remember_workflow {
+                    payload["workflowGrant"] = grants::key(&row, &item)?;
+                    answer["rememberWorkflow"] = json!(true);
+                }
                 let verifier = match &action {
                     AssistanceAction::ApproveVerification { session, .. }
                         if user && payload["requiresVerifier"] == true =>
@@ -972,7 +1133,7 @@ impl Store {
                 if let Some(session) = verifier {
                     route_verification(&tx, &item, &row, &mut payload, session)?;
                 }
-                if user || delegated {
+                if (user && confirmed.is_none()) || delegated {
                     change(&tx, &item, "created", &payload, note)?;
                 } else {
                     change(&tx, &item, "approved", &payload, note)?;
@@ -980,8 +1141,14 @@ impl Store {
             }
             AssistanceAction::Heartbeat if !user && status == "assisting" => {
                 let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-                let deadline =
-                    (now + 1800).min(item["createdAt"].as_i64().ok_or(Error::Stale)? + 14400);
+                let deadline = (now + 1800).min(
+                    payload
+                        .get("rootCreatedAt")
+                        .unwrap_or(&item["createdAt"])
+                        .as_i64()
+                        .ok_or(Error::Stale)?
+                        + 14400,
+                );
                 if row["execution"]["mode"] == "cli" {
                     tx.execute(
                         "UPDATE runs SET lease_until=max(lease_until,unixepoch()+?) WHERE id=?",
@@ -1009,8 +1176,13 @@ impl Store {
                 let permission: AssistanceRequest =
                     serde_json::from_value(payload["permission"].clone())?;
                 resolve(&tx, &row, permission)?;
+                if payload["decision"]["grantId"].is_string()
+                    && grants::matching(&tx, &row, &item)?.as_ref() != Some(&payload["decision"])
+                {
+                    return Err(Error::Stale);
+                }
                 if matches!(action, AssistanceAction::Takeover) {
-                    if !can_take_over(&row, policy.scope) {
+                    if !can_take_over(&row, policy.scope) || payload["canTakeover"] != true {
                         return Err(Error::invalid("仅开启整项接管的独立 CLI 开发任务允许接管"));
                     }
                     takeover = Some(take_over(&tx, &item, &row, &answer)?);
@@ -1027,7 +1199,14 @@ impl Store {
                     payload["executor"] = json!({"provider":item["provider"],"threadId":item["threadId"],"hostScope":item["hostScope"]});
                     let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
                     payload["deadline"] = json!(
-                        (now + 1800).min(item["createdAt"].as_i64().ok_or(Error::Stale)? + 14400)
+                        (now + 1800).min(
+                            payload
+                                .get("rootCreatedAt")
+                                .unwrap_or(&item["createdAt"])
+                                .as_i64()
+                                .ok_or(Error::Stale)?
+                                + 14400
+                        )
                     );
                     change(
                         &tx,
@@ -1056,7 +1235,9 @@ impl Store {
                         "代执行结果需要 completed 或 failed、摘要和非空 evidence，验收不得修改源码，最大 64 KiB",
                     ));
                 }
-                if policy.scope == Scope::Action
+                if (policy.scope == Scope::Action
+                    || payload["workflowGrant"].is_object()
+                    || payload["decision"]["grantId"].is_string())
                     && report["executedCommand"] != payload["permission"]["command"]
                 {
                     return Err(Error::invalid(
@@ -1069,10 +1250,21 @@ impl Store {
                     || report
                         .get("networkUsed")
                         .is_some_and(|value| !value.is_boolean())
-                    || row["input"]["context"]["node"]["taskNetwork"] == "deny"
-                        && report["networkUsed"] == true
+                    || report["networkUsed"] == true
+                        && (payload["networkDenied"] == true
+                            || !payload["permission"]["capabilities"]
+                                .as_array()
+                                .is_some_and(|caps| caps.contains(&json!("network"))))
+                    || report
+                        .get("networkScope")
+                        .is_some_and(|scope| scope != &payload["permission"]["networkScope"])
                 {
                     return Err(Error::invalid("执行目录或联网情况与审批范围冲突"));
+                }
+                if let Some(permission) = recovery::infer(&item, &report) {
+                    let next = recovery::follow_up(&tx, &item, &row, &answer, permission)?;
+                    tx.commit()?;
+                    return Ok(next);
                 }
                 let result = json!({"mode":"foreground","summary":report["summary"],"report":report,
                     "scope":policy.scope,"phase":payload["phase"],"executor":payload["executor"],

@@ -73,6 +73,7 @@ strong,b {font-weight:600}
 #app.hideInfo {--right:0px}
 #sidebar,#inspector {grid-row:2;overflow:hidden;display:flex;flex-direction:column}
 #sidebar {
+  --nav-inset:11px;
   grid-column:1;justify-self:end;width:var(--nav);background:var(--side);
   border-right:1px solid var(--line);white-space:nowrap;font-size:13px
 }
@@ -97,14 +98,32 @@ kbd {margin-left:auto;font:12px -apple-system,sans-serif;color:var(--quiet)}
 .list {overflow-y:auto;overflow-x:hidden;min-height:0;flex:1;padding:0 11px}
 .group {font-size:12px;color:var(--muted);margin-top:8px;margin-bottom:4px;padding:0 4px 0 1px}
 .group button {padding:4px 6px}
-.nav {display:flex;width:100%;height:36px;justify-content:flex-start;margin:1px 0;padding:0 11px;gap:10px}
+.group.row {gap:1px}
+.group .category-label {justify-content:flex-start;min-width:0;gap:5px;text-align:left}
+.group .iconbtn {height:24px;width:24px;flex:none;padding:3px}
+.group [data-do=editCategory] {opacity:0}
+.group:is(:hover,:focus-within) [data-do=editCategory] {opacity:1}
+.new-category {color:var(--muted);font-size:12px;gap:6px;padding:7px 8px;margin:6px 0}
+[data-do=deleteCategory] {align-self:flex-start}
+.workflow-tags {flex-wrap:wrap}
+.workflow-tags .tag,dialog .between>.tag,.archived-flow .small {max-width:100%;overflow-wrap:anywhere}
+.split-rule {white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);line-height:1.6;user-select:text;-webkit-user-select:text}
+.nav {display:flex;width:100%;height:36px;justify-content:flex-start;margin:1px 0;padding:0 var(--nav-inset);gap:10px}
 .nav svg {color:var(--muted)}
 .nav.active {font-weight:550}
 .nav.active svg {color:var(--accent)}
-.flow-entry {position:relative}
+.flow-entry {position:relative;margin-left:min(calc(var(--depth) * 16px),calc(20px + var(--depth) * 5px))}
+.flow-toggle {position:absolute;top:50%;left:calc(var(--nav-inset) - 7px);transform:translateY(-50%);width:30px;height:28px;padding:0;color:var(--muted)}
+.flow-toggle::after {content:"";position:absolute;right:4px;top:4px;width:6px;height:7px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.flow-toggle[aria-expanded=true]::after {transform:rotate(90deg)}
+@media (prefers-reduced-motion:no-preference){
+  .flow-toggle::after {transition:transform .15s ease}
+}
+.flow-toggle + .nav {padding-left:calc(var(--nav-inset) + 26px)}
+.flow-toggle:is(:hover,:focus-visible),.flow-entry:has(.nav.active) .flow-toggle {color:var(--accent)}
 .flow-entry .iconbtn {position:absolute;right:4px;top:50%;transform:translateY(-50%);width:26px;height:26px;opacity:0;pointer-events:none}
 .flow-entry:hover .iconbtn,.flow-entry:focus-within .iconbtn {opacity:1;pointer-events:auto}
-.flow-entry:hover .nav,.flow-entry:focus-within .nav {padding-right:34px}
+.flow-entry:has([data-do=archive]):is(:hover,:focus-within) .nav {padding-right:34px}
 .archive-count {margin-left:auto;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 .archive-note {overflow-wrap:anywhere}
 .archived-flow {gap:16px}
@@ -130,7 +149,11 @@ kbd {margin-left:auto;font:12px -apple-system,sans-serif;color:var(--quiet)}
 #assistanceList[hidden] {display:none}
 .node[data-state=permission]:not(.selected) {border-color:var(--orange)}
 .assistance {border:1px solid color-mix(in srgb,var(--orange) 40%,var(--line));padding:12px;border-radius:10px;overflow-wrap:anywhere;background:color-mix(in srgb,var(--gold) 32%,var(--bg));user-select:text;-webkit-user-select:text}
-.assistance code {white-space:pre-wrap;background:var(--field);border-radius:6px;padding:8px;font-size:12px}
+#assist-network-options summary {cursor:pointer;font-size:13px}
+#assist-network-options[open] summary {margin-bottom:8px}
+#assist-network-options .row {flex-wrap:wrap}
+#assist-grants {overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
+.assistance code,#assist-grants code {white-space:pre-wrap;background:var(--field);border-radius:6px;padding:8px;font-size:12px}
 .assistance p {white-space:pre-wrap;margin:0}
 .assistance .row {flex-wrap:wrap}
 #runFailures {flex:none;gap:5px;font-size:13px;padding:6px 9px;background:color-mix(in srgb,var(--danger) 10%,transparent)}
@@ -469,6 +492,7 @@ dialog.wide:has(.figure-view) {width:min(1040px,94vw)}
 .git-panel summary {font-size:13px;color:var(--accent);cursor:pointer}
 .git-panel pre {background:var(--paper);border-radius:8px;max-height:260px;overflow:auto;padding:10px;white-space:pre}
 .git-panel small {color:var(--muted)}
+.commit-message {white-space:pre-wrap;overflow-wrap:anywhere}
 .mono,code,pre {font:12px/1.65 "SF Mono",Menlo,monospace;user-select:text;-webkit-user-select:text;overflow-wrap:anywhere}
 pre {white-space:pre-wrap;padding:12px;background:var(--side);border:1px solid var(--line);border-radius:9px;overflow:auto}
 #toast {position:fixed;top:68px;left:50%;translate:-50% 8px;opacity:0;pointer-events:none;padding:10px 17px;background:#252638;color:white;border-radius:9px;box-shadow:var(--float);font-size:13px;transition:.18s;z-index:30;max-width:80vw}
@@ -786,6 +810,10 @@ dialog:has(.commands) .scroll {overflow:hidden;padding-top:0}
 #suggestions button[aria-pressed=true] {background:var(--tint);border-color:var(--tint);color:var(--accent)}
 #review {border-bottom:1px solid var(--line);padding:0 3px 10px;margin-bottom:11px;overflow-wrap:anywhere}
 #review h3 {color:var(--accent);font-size:12.5px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.proposal-nav {display:flex;align-items:center;gap:8px 12px;padding:7px 0 4px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.proposal-nav select {flex:1 1 180px;max-width:100%;padding:5px 8px;color:var(--accent);font-weight:550;background:var(--tint);border-color:transparent;text-overflow:ellipsis}
+.proposal-nav label {display:flex;align-items:center;gap:4px;cursor:pointer}
+.proposal-nav input {margin:0;accent-color:var(--accent)}
 .change-list {max-height:min(16vh,130px);overflow:auto;overscroll-behavior:contain;user-select:text;-webkit-user-select:text}
 .change-list div {font-size:13px;line-height:1.65;white-space:pre-wrap;padding-top:4px}
 #promptError {font-size:12px;color:var(--danger)}
@@ -803,7 +831,8 @@ dialog:has(.commands) .scroll {overflow:hidden;padding-top:0}
  .platforms button {padding:0 6px}
  .node-heading {margin:10px 0}
  .sidebar-foot {margin-bottom:8px}
- .nav {font-size:12.5px;padding:0 8px}
+ #sidebar {--nav-inset:8px}
+ .nav {font-size:12.5px}
 }
 @media(max-width:970px){
  #app {--left:0px;--nav:218px}

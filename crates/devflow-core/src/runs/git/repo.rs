@@ -1,9 +1,10 @@
 use crate::{Error, Result};
 use devflow_host::git_command as command;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output},
 };
 use uuid::Uuid;
 
@@ -78,7 +79,7 @@ pub(super) fn stage_head(root: &Path, reference: &str) -> Result<Option<String>>
 // Git's unmerged index intact so capture cannot publish unresolved conflicts.
 pub(super) fn apply_incoming(root: &Path, base: &str, tip: &str) -> Result<Vec<String>> {
     let tree = git(root, &["rev-parse", &format!("{tip}^{{tree}}")])?;
-    let delta = commit(root, base, &tree, "DevFlow · 子工作流增量")?;
+    let delta = snapshot(root, base, &tree, "DevFlow · 子工作流增量")?;
     if delta == base {
         return Ok(vec![]);
     }
@@ -180,26 +181,107 @@ pub(super) fn tree(root: &Path) -> Result<String> {
     result
 }
 
-pub(super) fn commit(repo: &Path, parent: &str, tree: &str, message: &str) -> Result<String> {
+pub(super) fn snapshot(repo: &Path, parent: &str, tree: &str, message: &str) -> Result<String> {
     if git(repo, &["rev-parse", &format!("{parent}^{{tree}}")])? == tree {
         return Ok(parent.to_owned());
     }
     text(output(
         command(repo)?
-            .args([
-                "-c",
-                "user.name=DevFlow",
-                "-c",
-                "user.email=devflow@localhost",
-                "commit-tree",
-                tree,
-                "-p",
-                parent,
-                "-m",
-                message,
-            ])
+            .env("GIT_AUTHOR_NAME", "DevFlow")
+            .env("GIT_AUTHOR_EMAIL", "devflow@localhost")
+            .env("GIT_COMMITTER_NAME", "DevFlow")
+            .env("GIT_COMMITTER_EMAIL", "devflow@localhost")
+            .args(["commit-tree", tree, "-p", parent, "-m", message])
             .output()?,
     )?)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Delivery {
+    commit_message: String,
+    author: String,
+    committer: String,
+}
+
+// Let Git resolve repository, worktree and conditional settings. The process
+// launching DevFlow may itself be running inside an unrelated Git operation.
+fn identity(repo: &Path, role: &str, commit: &mut Command) -> Result<String> {
+    let name = format!("GIT_{role}_NAME");
+    let email = format!("GIT_{role}_EMAIL");
+    let date = format!("GIT_{role}_DATE");
+    let result = command(repo)?
+        .env_remove(&name)
+        .env_remove(&email)
+        .env_remove(&date)
+        .env_remove("EMAIL")
+        .args([
+            "-c",
+            "user.useConfigOnly=true",
+            "var",
+            &format!("GIT_{role}_IDENT"),
+        ])
+        .output()?;
+    let invalid = || {
+        Error::invalid(format!(
+            "{} 缺少有效的 Git 身份，请在该仓库配置 git config user.name 和 git config user.email 后重新验收",
+            repo.display()
+        ))
+    };
+    if !result.status.success() {
+        return Err(invalid());
+    }
+    let raw = text(result.stdout)?;
+    let (person, address) = raw.rsplit_once(" <").ok_or_else(invalid)?;
+    let (address, _) = address.split_once('>').ok_or_else(invalid)?;
+    if person.trim().is_empty() || address.trim().is_empty() {
+        return Err(invalid());
+    }
+    commit
+        .env(name, person)
+        .env(email, address)
+        .env_remove(date);
+    Ok(format!("{person} <{address}>"))
+}
+
+pub(super) fn deliver(
+    repo: &Path,
+    parent: &str,
+    tree: &str,
+    message: &str,
+    checked: Option<&str>,
+) -> Result<(String, Option<Delivery>)> {
+    if git(repo, &["rev-parse", &format!("{parent}^{{tree}}")])? == tree {
+        return Ok((parent.into(), None));
+    }
+    let mut cmd = command(repo)?;
+    let delivery = Delivery {
+        commit_message: message.into(),
+        author: identity(repo, "AUTHOR", &mut cmd)?,
+        committer: identity(repo, "COMMITTER", &mut cmd)?,
+    };
+    // Reuse the exact independently tested commit, including its timestamps.
+    // Older trials may still refer to an internal snapshot or bot commit.
+    if let Some(id) = checked {
+        let metadata = git(
+            repo,
+            &[
+                "log",
+                "-1",
+                "--format=%an <%ae>%x00%cn <%ce>%x00%B",
+                id,
+                "--",
+            ],
+        )?;
+        if metadata == format!("{}\0{}\0{message}", delivery.author, delivery.committer) {
+            return Ok((id.into(), Some(delivery)));
+        }
+    }
+    let id = text(output(
+        cmd.args(["commit-tree", tree, "-p", parent, "-m", message])
+            .output()?,
+    )?)?;
+    Ok((id, Some(delivery)))
 }
 
 // Use explicit three-way bases. A reverse transition merges the old tree

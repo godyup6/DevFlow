@@ -209,7 +209,30 @@ impl Store {
         preview: bool,
         verified_heads: &[String],
     ) -> Result<Value> {
+        self.review_with_message(
+            request_id,
+            decision,
+            reviewer,
+            preview,
+            verified_heads,
+            None,
+        )
+    }
+
+    pub fn review_with_message(
+        &mut self,
+        request_id: &str,
+        decision: &Decision,
+        reviewer: Option<&str>,
+        preview: bool,
+        verified_heads: &[String],
+        commit_message: Option<&str>,
+    ) -> Result<Value> {
         let mut request = json!({"review":decision});
+        if let Some(message) = commit_message {
+            request["commitMessage"] =
+                json!(super::report::commit_message(message, &decision.run)?);
+        }
         if !verified_heads.is_empty() {
             request["verifiedHeads"] = json!(verified_heads);
         }
@@ -242,6 +265,9 @@ impl Store {
                 }
                 return result;
             }
+        }
+        if commit_message.is_some() {
+            return Err(Error::invalid("仅通过 Git 任务验收时可设置提交说明"));
         }
         self.write_request(request_id, request, preview, |tx| {
             review(tx, request_id, decision, reviewer, preview, None)

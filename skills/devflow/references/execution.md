@@ -239,6 +239,10 @@
 
 人工领取和监听接手使用 `workspace.bindings`，Runner 自动切换到相应目录。同一平台多个 Git 仓库按仓库分别保存，工作区内仅修改开发、公共角色的目录。验收前核对 `run get` 返回的 `result.git` 和 `result.files`。`task review --accept --dry-run` 给出试集成结果，差异预览最多 128 KB。需要时在仓库内运行 `git diff "$old" "$new"` 查看完整差异。
 
+开发与返工的交付报告可包含 `"commitMessage":"feat(notes): 支持按标签筛选笔记"`，以实际项目约定为准。按验收时的 `--commit-message`、开发报告的 `commitMessage`、平台和任务名依次取值。同一任务的各目标仓库共用说明，各自使用仓库配置的作者和提交者。身份缺失时核对该仓库的 `git config user.name` 和 `git config user.email`，使用用户确认的身份补齐后重新验收。
+
+验收后按仓库核对 `review.git[].snapshot` 与 `result.git[].commit`。正式提交号以验收回执中的 `new` 为准，`old` 与 `new` 相同表示没有新增提交。历史记录缺少 `snapshot` 时，通过同一运行的 `result.git` 查阅原始快照。
+
 - `git[].stage.reference` 是 DevFlow 管理的父级临时引用。由验收命令推进，`branch` 表示最终目标。根任务通过时应用到本地目标分支，需检出该分支并保持工作区干净。子方案回退也按预览中的集成目标执行，随后逐级复验父任务。
 - 父任务领取时，`workspace.repositories[].incoming` 记录本次导入子图的 `base`、`tip` 和 `reference`。在隔离工作区检查 `git status`，核对 `conflicts` 列出的路径，逐文件解决并用 `git add -- <路径>` 或 `git rm -- <路径>` 标记，验证结果后再提交任务。
 - 并行分支先后通过会改变集成基线。自动验收的 Swarm 任务按[集成复验](acceptance.md#集成复验)再次派发独立验收。手动验收预览出现 `recheck=true` 时检出预览中的 `new` 到独立临时目录复验，通过后给验收命令追加 `--verified-head` 和该仓 `old`。试集成出现冲突时记录具体文件，按验收授权退回并用 `run retry` 从新基线重新适配。旧实现可通过原运行的 `result.git[].patch` 和 `commit` 核对。
@@ -256,7 +260,7 @@
 
 ## 权限协助申请
 
-在工作流设置中绑定桌面总 Agent。子工作流可沿用上级绑定。默认由总 Agent 审批当前阶段协助，成功回传证据后自动续作。审批人可改为用户或关闭协助。用户明确授权后可用 `workflow update --id "$workflow" --revision "$revision" --request-id "$id" --assistance '{"reviewer":"main","scope":"stage","autoResume":true,"remember":false,"allowNetwork":false}'` 设置完整策略。可用范围为 `background`、`action`、`stage`、`task`，审批人为 `main`、`user`、`off`。相同操作记忆限同一租约、目标、策略、阶段、目录、参数、能力和预期产物。单次后台联网需用户在桌面批准或显式开启 `allowNetwork`，节点禁网优先。
+在工作流设置中绑定桌面总 Agent。子工作流可沿用上级绑定。默认由总 Agent 审批当前阶段协助，成功回传证据后自动续作。审批人可改为用户或关闭协助。用户明确授权后可用 `workflow update --id "$workflow" --revision "$revision" --request-id "$id" --assistance '{"reviewer":"main","scope":"stage","autoResume":true,"remember":false,"allowNetwork":false,"foregroundNetwork":[]}'` 设置完整策略。可用范围为 `background`、`action`、`stage`、`task`，审批人为 `main`、`user`、`off`。`remember` 限同一租约。用户在审批时可额外选择工作流记忆，成功提交后匹配原会话、宿主、策略、平台、开发阶段、原目录、操作、参数、能力、联网用途和预期产物。独立验收和上传发布逐次处理。单次后台联网需用户在桌面批准或显式开启 `allowNetwork`，节点禁网优先。
 
 在策略中可加 `"verificationSession":{"provider":"codex","source":"desktop","sessionId":"原会话 ID","cwd":"/原会话工作目录"}` 指定独立验收协助会话。核对其未参与开发且与总会话和后台执行者不同。受管 CLI 的验收协助遇到会话冲突时，桌面用户可为本次申请另选独立会话。
 
@@ -277,8 +281,9 @@
 }
 ```
 
+- 联网时填写 `"capabilities":["network"]` 和 `networkScope`。本机端口或回环通信用 `local`，恢复依赖用 `dependencies` 和 `operation=dependency_install`，访问外网用 `external`，上传发布用 `upload`。仅前三项可由用户配置到 `foregroundNetwork`。下载受阻时提供实际可用于下载的参数数组，核对离线选项。保留真实的错误证据、目录和检查点。
 - 申请和回执可引用本次任务已登记的依赖缓存目录。遇到 `assistanceCorrection` 时只补正申请，禁止重复执行命令，无法补正则报告原因。支持原生续接且身份已核实的会话最多补正两次。
 - 托管任务由 Runner 保存检查点、保持租约和工作区、通知绑定会话。初始等待 30 分钟，前台领取后可用心跳续期。收到 `assistanceResults` 后核对实际修改、证据及剩余步骤，最后按原任务协议提交。单个任务进程组最多协助八轮。缺少绑定、被拒绝、超时或前台失败时核对 `run context` 的 `checkpoint` 和运行记录。
 - 等待协助期间后台进程中断，可通过桌面恢复调度或 `agent recover` 核对。仅在租约、申请时限、执行代次、目录与缓存仍有效时接续原等待。若续作已开始，先核对实际产物和运行记录。普通工作流开发失败后，用户明确指定总会话接手可用 `run retry --run "$run" --main-session "$thread" --revision "$projectRevision" --request-id "$retryId"`，核对绑定与原工作区后按需添加 `--reuse-workspace`。
-- 原生会话、监听器或手动执行者使用 `task assist --run "$run" --attempt "$attempt" --generation "$generation" --request-id "$id" --input "$permissionFile"`。文件中只写上例的 `permission` 对象。申请后暂停写入并继续续租。用 `permission inspect --request-id "$id"` 核对，协助完成并确认租约有效后再继续。拒绝或过期时按环境受阻报告收尾。每次新请求使用新 ID。
+- 原生会话、监听器或手动执行者使用 `task assist --run "$run" --attempt "$attempt" --generation "$generation" --request-id "$id" --input "$permissionFile"`。文件中只写上例的 `permission` 对象。申请后暂停写入并继续续租。用 `permission inspect --request-id "$id"` 核对，状态为 `superseded` 时改查 `result.requestId`。协助完成并确认租约有效后再继续。拒绝或过期时按环境受阻报告收尾。每次新请求使用新 ID。
 - 总会话按[权限审批与前台协助](session.md#权限审批与前台协助)操作。前台参与开发时另选会话独立验收。整项接管后原执行者立即停止，接管者获得新租约并沿用当前工作区。

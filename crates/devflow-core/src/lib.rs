@@ -1,4 +1,6 @@
 pub mod author;
+mod categories;
+pub use categories::{CategoryChanges, WorkflowCategory};
 pub mod code;
 mod groups;
 pub mod i18n;

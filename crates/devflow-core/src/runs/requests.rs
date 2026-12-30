@@ -375,10 +375,7 @@ impl Store {
         let mut query=self.0.prepare("SELECT s.id FROM session_requests s JOIN group_workflows_view w ON s.workflow=w.id
             WHERE (?1 IS NULL OR (s.thread=?1 AND s.provider=?2 AND s.host_scope=?3 AND s.response_mode='skill')) AND w.body->>'$.archivedAt' IS NULL
             AND (?1 IS NULL OR s.kind<>'permission' OR s.status NOT IN ('user','paused')) AND
-            (s.ended IS NULL OR (?1 IS NULL AND s.dismissed=0 AND s.kind='compose'
-             AND s.status='completed' AND json_array_length(s.result,'$.operations')>0
-             AND s.revision=(SELECT revision FROM project)
-             AND s.id=(SELECT reply->>'$.requestId' FROM composer_replies WHERE workflow=s.workflow AND request_id='')))
+            (s.ended IS NULL OR (?1 IS NULL AND s.id IN (SELECT id FROM pending_session_previews)))
             ORDER BY s.rowid")?;
         let ids = query.query_map(
             params![
@@ -786,8 +783,19 @@ impl Store {
             let mut full = result.clone();
             full["operations"] = answer["operations"].clone();
             if item["revision"] != storage::revision(&tx)? && answer["operations"].is_array() {
-                full["stale"] = json!(true);
-                result["stale"] = json!(true);
+                let (body, config): (String, String) = tx.query_row(
+                    "SELECT body,config FROM group_workflows_view w JOIN selected_group g ON g.id=w.group_id WHERE w.id=?",
+                    [workflow],
+                    |row| Ok((row.get(0)?,row.get(1)?)),
+                )?;
+                let flow: crate::Workflow = serde_json::from_str(&body)?;
+                if !flow.draft.matches_composer_canvas(
+                    &item["payload"]["context"],
+                    &serde_json::from_str(&config)?,
+                ) {
+                    full["stale"] = json!(true);
+                    result["stale"] = json!(true);
+                }
             }
             finish(&tx, id, &answer, &full, "completed")?;
             if tx.execute("UPDATE composer_replies SET request_id='',reply=? WHERE workflow=? AND request_id=?",

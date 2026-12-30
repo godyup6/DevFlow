@@ -42,6 +42,7 @@ function showCommands(){
     ['layout','Network',tr('自动布局')],
     ['snap','Camera',tr('工作流快照'),shortcut('S')],
     ['settings','Settings2',tr('工作流设置')],
+    ['newCategory','Plus',tr('添加组别')],
     ['project','Box',tr('切换或新建项目组')],
     ['editGroup','Layers',tr('项目组配置与开发平台')]
   ]

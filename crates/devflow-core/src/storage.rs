@@ -270,6 +270,19 @@ impl Store {
             AND archived_at IS NULL;
             CREATE TEMP VIEW group_workflows_view AS SELECT * FROM workflows
             WHERE group_id=(SELECT id FROM selected_group);
+            CREATE TEMP VIEW pending_session_previews AS
+            SELECT s.id,s.workflow,s.payload,s.result FROM session_requests s
+            JOIN group_workflows_view w ON w.id=s.workflow
+            JOIN composer_replies c ON c.workflow=s.workflow AND c.request_id=''
+              AND c.reply->>'$.requestId'=s.id
+            WHERE s.kind='compose' AND s.status='completed' AND s.dismissed=0
+              AND json_array_length(s.result,'$.operations')>0
+              AND w.body->>'$.archivedAt' IS NULL
+              AND w.body->>'$.mainAgent.provider'=s.provider
+              AND w.body->>'$.mainAgent.sessionId'=s.thread
+              AND w.body->>'$.mainAgent.source'=s.payload->>'$.session.source'
+              AND w.body->>'$.mainAgent.cwd'=s.payload->>'$.session.cwd'
+              AND NOT EXISTS(SELECT 1 FROM run_requests r WHERE r.id=s.id);
             CREATE TEMP VIEW current_delegations AS
             SELECT d.run, CASE WHEN d.detail->>'$.parentRun' IS NOT NULL AND p.id IS NULL
               THEN json_set(d.detail,'$.parentInactive',json('true')) ELSE d.detail END AS detail
@@ -380,7 +393,7 @@ impl Store {
     }
 
     pub fn import(&mut self, raw: &str) -> Result<u64> {
-        let mut project = Project::parse(raw)?;
+        let (mut project, catalog) = Project::parse_backup(raw)?;
         for flow in &mut project.flows {
             let mut highest = flow.draft.published;
             for snap in &mut flow.snapshots {
@@ -397,6 +410,17 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_revision(&tx, 0)?;
         tx.execute("INSERT INTO legacy_backup(id,original) VALUES(1,?)", [raw])?;
+        project.group_id = crate::groups::initialize(&tx, &project.project)?;
+        if let Some(mut catalog) = catalog {
+            crate::categories::normalize(&mut catalog)?;
+            tx.execute(
+                "UPDATE project_groups SET config=? WHERE id=?",
+                params![
+                    json!({"workflowCategories":catalog}).to_string(),
+                    project.group_id
+                ],
+            )?;
+        }
         let revision = persist(&tx, project, 0, "import", None)?;
         tx.commit()?;
         Ok(revision)
@@ -801,7 +825,7 @@ pub(crate) fn persist(
     kind: &str,
     publishing: Option<&str>,
 ) -> Result<u64> {
-    let group_id = if previous == 0 {
+    let group_id = if previous == 0 && kind != "import" {
         crate::groups::initialize(tx, &project.project)?
     } else {
         let id = crate::groups::selected(tx)?;
@@ -817,8 +841,23 @@ pub(crate) fn persist(
         compact_images(&mut project)?;
     }
     let mut images_changed = false;
+    if previous == 0 {
+        let raw: String = tx.query_row(
+            "SELECT config FROM project_groups WHERE id=?",
+            [&group_id],
+            |r| r.get(0),
+        )?;
+        let config: crate::ProjectConfig = serde_json::from_str(&raw)?;
+        for flow in &project.flows {
+            config.check_category(flow.draft.category_id())?;
+        }
+    }
     if kind == "save" && previous > 0 {
-        let mut prior = read_project(tx)?.project;
+        let State {
+            project: mut prior,
+            config,
+            ..
+        } = read_project(tx)?;
         ProjectView::take(&mut prior);
         // Raw project/draft saves also serve undo and redo. A shorter prefix
         // can undo an append, but existing slots must never change identity.
@@ -829,6 +868,7 @@ pub(crate) fn persist(
             .collect();
         for flow in &mut project.flows {
             let draft = &mut flow.draft;
+            config.check_category(draft.category_id())?;
             let new_tree = !old_graphs.contains_key(&draft.id)
                 && draft
                     .parent

@@ -94,7 +94,39 @@ pub(super) fn protocol(row: &Value) -> Value {
     if crate::i18n::english() {
         crate::i18n::english_protocol(&mut protocol);
     }
+    if row["input"]["gitManaged"] == true && row["phase"] != "verify" {
+        let guidance = crate::i18n::agent_text(
+            "Git 开发或返工有代码改动时，请在顶层 commitMessage 中按项目规范和目标分支近期提交风格概述实际改动，可附正文。省略运行 ID 和内部快照标签。",
+        );
+        protocol["instructions"] = json!(format!(
+            "{} {guidance}",
+            protocol["instructions"].as_str().unwrap()
+        ));
+    }
     protocol
+}
+
+pub(super) fn commit_message(value: &str, run: &str) -> Result<String> {
+    let message = value.replace("\r\n", "\n");
+    let message = message.trim();
+    if message.is_empty()
+        || message.encode_utf16().count() > 4096
+        || message
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(Error::invalid(
+            "commitMessage 应为非空提交说明，最多 4096 字符",
+        ));
+    }
+    if message
+        .lines()
+        .next()
+        .is_some_and(|title| title.contains(run))
+    {
+        return Err(Error::invalid("Git 提交标题请描述实际改动，省略运行 ID"));
+    }
+    Ok(message.to_owned())
 }
 
 fn filled(value: &Value) -> bool {
@@ -210,6 +242,15 @@ pub(super) fn validate_submission(row: &Value, report: &Value) -> Result<()> {
         Some("failed") => return Ok(()),
         Some("completed") => {}
         _ => return Err(Error::invalid("status 应为 completed 或 failed")),
+    }
+    if row["input"]["gitManaged"] == true
+        && row["phase"] != "verify"
+        && let Some(message) = report.get("commitMessage")
+    {
+        commit_message(
+            message.as_str().unwrap_or_default(),
+            row["run"].as_str().ok_or(Error::Stale)?,
+        )?;
     }
     if evaluates_checks(row, report) {
         // Attachment names are resolved before the frozen checks are evaluated.
