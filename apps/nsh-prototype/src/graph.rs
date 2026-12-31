@@ -1,12 +1,14 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::{Add, Mul, Sub},
 };
 
-pub const WIDTH: f32 = 218.0;
-pub const HEIGHT: f32 = 126.0;
-pub const COL: f32 = 294.0;
-pub const ROW: f32 = 178.0;
+pub const WIDTH: f32 = 236.0;
+pub const HEIGHT: f32 = 132.0;
+// The 10-point port includes eight points of hit padding on each side.
+pub const PORT_RADIUS: f32 = 13.;
+pub const COL: f32 = 279.0;
+pub const ROW: f32 = 226.0;
 pub const SAMPLES: [&str; 3] = ["首屏性能优化", "纸月笔记改版", "并行开发压测"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -65,15 +67,48 @@ impl Camera {
 
     pub fn zoom(&mut self, at: Pos, factor: f32) {
         let anchor = self.world(at);
-        self.scale = (self.scale * factor).clamp(0.001, 2.2);
+        // Fit can go below the manual zoom limit to show very large graphs.
+        self.scale = (self.scale * factor).clamp(self.scale.min(0.15), 2.2);
         self.offset = at - anchor * self.scale;
     }
 
-    pub fn fit(frames: impl Iterator<Item = Frame>, size: Pos) -> Self {
-        let Some(frame) = frames.reduce(Frame::union) else {
+    pub fn wire_button_scale(self) -> f32 {
+        // Leave room for the adjacent cards when the gap between rows shrinks.
+        (self.scale * 3.).min(1.)
+    }
+
+    pub fn fit(frames: &[Frame], size: Pos, map: Option<Pos>) -> Self {
+        let Some(mut region) = frames.iter().copied().reduce(Frame::union) else {
             return Self::default();
         };
-        Self::framing(frame, size, 32.0, 1.12)
+        let top = toolbar_inset(size.x);
+        region.size.y += 48.;
+        let fit = |space: Pos| {
+            let mut camera = Self::framing(region, space - pos(0., top - 28.), 28., 1.14);
+            camera.offset.y += top - 28.;
+            camera
+        };
+        let full = fit(size);
+        let Some(map) = map else {
+            return full;
+        };
+        let corner = Frame::between(size - map - pos(26., 20.), size);
+        let blocked = frames.iter().any(|&frame| {
+            let mut rect = frame;
+            rect.size.y += 48.;
+            full.project(rect).overlaps(corner)
+        });
+        if !blocked {
+            return full;
+        }
+        // Reserve only the more economical strip when cards would fall under the map.
+        let left = fit(pos(corner.origin.x, size.y));
+        let above = fit(pos(size.x, corner.origin.y));
+        if left.scale > above.scale {
+            left
+        } else {
+            above
+        }
     }
 
     pub fn framing(frame: Frame, size: Pos, inset: f32, maximum: f32) -> Self {
@@ -133,12 +168,18 @@ impl Frame {
         self.origin + self.size
     }
     pub fn input(self) -> Pos {
-        self.origin + pos(0.0, self.size.y * 0.5)
+        self.origin + pos(self.size.x * 0.5, 0.)
     }
     pub fn output(self) -> Pos {
-        self.input() + pos(self.size.x, 0.0)
+        self.input() + pos(0., self.size.y)
     }
 
+    pub fn append_button(self) -> Pos {
+        self.output() + pos(0., 35.)
+    }
+    pub fn successor(self) -> Pos {
+        self.output() + pos(-WIDTH * 0.5, ROW - HEIGHT)
+    }
     pub fn padded(self, margin: f32) -> Self {
         let padding = pos(margin, margin);
         Self {
@@ -191,7 +232,7 @@ pub struct Curve(pub Pos, pub Pos, pub Pos, pub Pos);
 
 impl Curve {
     pub fn new(a: Pos, b: Pos, scale: f32) -> Self {
-        let handle = pos(((b.x - a.x).abs() * 0.46).max(15.0 * scale), 0.0);
+        let handle = pos(0., ((b.y - a.y).abs() * 0.67).max(30.0 * scale));
         Self(a, a + handle, b - handle, b)
     }
     pub fn bounds(self) -> Frame {
@@ -250,54 +291,50 @@ impl Route {
     }
 }
 
+// Use vertical exits even if the endpoint sits next to a taller plan group.
 fn route(a: Frame, b: Frame, obstacles: &[Frame]) -> Vec<Curve> {
     let start = a.output();
     let end = b.input();
     let direct = Curve::new(start, end, 1.0);
     let blocked = |c: Curve, frame: Frame| {
-        frame.overlaps(c.bounds()) && (0..=32).any(|i| frame.contains(c.point(i as f32 / 32.0)))
+        frame.overlaps(c.bounds()) && (0..=48).any(|i| frame.contains(c.point(i as f32 / 48.)))
     };
     let clear = |parts: &[Curve]| {
         parts
             .iter()
             .all(|&part| !obstacles.iter().any(|&f| blocked(part, f)))
     };
-    let forward = end.x > start.x;
+    let forward = end.y > start.y;
     if forward && clear(&[direct]) {
         return vec![direct];
     }
-
-    // If a wider neighbour projects into the gap, extend the horizontal
-    // tangent beyond it before turning toward the destination.
     let mut lanes = Vec::new();
     for &frame in obstacles.iter().filter(|&&f| blocked(direct, f)) {
         for bend in [
-            pos(frame.end().x + 12., start.y),
-            pos(frame.origin.x - 12., end.y),
+            pos(start.x, frame.end().y + 12.),
+            pos(end.x, frame.origin.y - 12.),
         ] {
-            if bend.x > start.x + 15. && bend.x < end.x - 15. {
+            if bend.y > start.y + 15. && bend.y < end.y - 15. {
                 let parts = [Curve::new(start, bend, 1.), Curve::new(bend, end, 1.)];
                 if clear(&parts) {
                     return parts.to_vec();
                 }
             }
         }
-        lanes.extend([frame.origin.y - 12., frame.end().y + 12.]);
+        lanes.extend([frame.origin.x - 12., frame.end().x + 12.]);
     }
-    // Cross a row of intervening cards in a free lane. For a return edge
-    // the lane must clear the source and destination as well.
     let both = a.union(b);
-    lanes.extend([both.origin.y - 22., both.end().y + 22.]);
+    lanes.extend([both.origin.x - 22., both.end().x + 22.]);
     lanes.sort_by(|a, b| {
-        let cost = |y: f32| (y - start.y).abs() + (y - end.y).abs();
+        let cost = |x: f32| (x - start.x).abs() + (x - end.x).abs();
         cost(*a).total_cmp(&cost(*b))
     });
-    for y in lanes {
-        if !forward && y > both.origin.y && y < both.end().y {
+    for x in lanes {
+        if !forward && x > both.origin.x && x < both.end().x {
             continue;
         }
-        let first = pos(start.x + 36., y);
-        let last = pos(end.x - 36., y);
+        let first = pos(x, start.y + 42.);
+        let last = pos(x, end.y - 42.);
         let parts = [
             Curve::new(start, first, 1.),
             Curve(first, first, last, last),
@@ -312,25 +349,25 @@ fn route(a: Frame, b: Frame, obstacles: &[Frame]) -> Vec<Curve> {
 
 pub fn routes(frames: &HashMap<usize, Frame>, edges: &[Edge]) -> Vec<Route> {
     let mut sorted = frames.iter().map(|(&id, &f)| (id, f)).collect::<Vec<_>>();
-    sorted.sort_by(|a, b| a.1.origin.x.total_cmp(&b.1.origin.x));
-    let widest = sorted.iter().map(|(_, f)| f.size.x).fold(0.0, f32::max);
+    sorted.sort_by(|a, b| a.1.origin.y.total_cmp(&b.1.origin.y));
+    let tallest = sorted.iter().map(|(_, f)| f.size.y).fold(0.0, f32::max);
     edges
         .iter()
         .filter_map(|&(from, to)| {
             let a = *frames.get(&from)?;
             let b = *frames.get(&to)?;
-            let start = a.output().x;
-            let end = b.input().x;
-            let (left, right) = if end > start {
+            let start = a.output().y;
+            let end = b.input().y;
+            let (top, bottom) = if end > start {
                 (start, end)
             } else {
-                (end - 36., start + 36.)
+                (end - 42., start + 42.)
             };
-            let lo = sorted.partition_point(|(_, f)| f.origin.x + widest <= left);
-            let hi = sorted.partition_point(|(_, f)| f.origin.x < right);
+            let lo = sorted.partition_point(|(_, f)| f.origin.y + tallest <= top);
+            let hi = sorted.partition_point(|(_, f)| f.origin.y < bottom);
             let obstacles = sorted[lo..hi]
                 .iter()
-                .filter(|(id, f)| *id != from && *id != to && f.end().x > left)
+                .filter(|(id, f)| *id != from && *id != to && f.end().y > top)
                 .map(|(_, f)| f.padded(6.0))
                 .collect::<Vec<_>>();
             Some(Route {
@@ -344,6 +381,11 @@ pub fn routes(frames: &HashMap<usize, Frame>, edges: &[Edge]) -> Vec<Route> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Draft,
+    Permission,
+    Assisting,
+    Failed,
+    Reference,
+    Skipped,
     Ready,
     Working,
     Review,
@@ -354,8 +396,13 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Draft => "待配置",
-            Self::Ready => "已就绪",
-            Self::Working => "执行中",
+            Self::Permission => "等待审批",
+            Self::Assisting => "前台协助",
+            Self::Failed => "执行失败",
+            Self::Reference => "仅参考",
+            Self::Skipped => "跳过",
+            Self::Ready => "待执行",
+            Self::Working => "进行中",
             Self::Review => "待验收",
             Self::Done => "已完成",
         }
@@ -428,6 +475,48 @@ pub fn check_edge(
     Ok(())
 }
 
+pub fn toolbar_inset(width: f32) -> f32 {
+    if width < 630. { 119. } else { 73. }
+}
+
+// Stable Kahn traversal. Layout order follows task creation order within each rank.
+pub fn arrangement(ids: &[usize], edges: &[Edge]) -> Vec<Pos> {
+    let indices: HashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let mut incoming = vec![0; ids.len()];
+    let mut next = vec![Vec::new(); ids.len()];
+    for (a, b) in edges {
+        let (Some(&from), Some(&to)) = (indices.get(a), indices.get(b)) else {
+            continue;
+        };
+        next[from].push(to);
+        incoming[to] += 1;
+    }
+    let mut ranks = vec![0; ids.len()];
+    let mut queue: VecDeque<_> = (0..ids.len()).filter(|&i| incoming[i] == 0).collect();
+    while let Some(i) = queue.pop_front() {
+        for &to in &next[i] {
+            ranks[to] = ranks[to].max(ranks[i] + 1);
+            incoming[to] -= 1;
+            if incoming[to] == 0 {
+                queue.push_back(to);
+            }
+        }
+    }
+    let mut counts = vec![0; ids.len()];
+    for &rank in &ranks {
+        counts[rank] += 1;
+    }
+    let mut columns = vec![0; ids.len()];
+    ranks
+        .into_iter()
+        .map(|r| {
+            let x = columns[r] as f32 - (counts[r] - 1) as f32 * 0.5;
+            columns[r] += 1;
+            pos(x * COL, r as f32 * ROW)
+        })
+        .collect()
+}
+
 pub struct Seed {
     pub title: String,
     pub area: &'static str,
@@ -437,22 +526,22 @@ pub struct Seed {
 
 pub fn sample(index: usize) -> (Vec<Seed>, Vec<Edge>) {
     if index == 2 {
-        // A layered DAG. Each link advances exactly one column.
+        // A layered DAG. Each link advances exactly one row.
         let nodes = (0..500)
             .map(|i| Seed {
                 title: format!("模块{:02} · 任务{:03}", i % 20 + 1, i + 1),
                 area: ["Web", "Android", "iOS", "鸿蒙"][i % 4],
-                origin: pos((i / 20) as f32 * COL, (i % 20) as f32 * ROW),
+                origin: pos((i % 20) as f32 * COL, (i / 20) as f32 * ROW),
                 value: ((i * 31) % 101) as u8,
             })
             .collect();
         let mut edges = Vec::with_capacity(1000);
         for i in 0..480 {
-            let column = (i / 20 + 1) * 20;
+            let next_row = (i / 20 + 1) * 20;
             edges.push((i, i + 20));
-            edges.push((i, column + (i + 1) % 20));
+            edges.push((i, next_row + (i + 1) % 20));
             if i % 12 == 0 {
-                edges.push((i, column + (i + 2) % 20));
+                edges.push((i, next_row + (i + 2) % 20));
             }
         }
         return (nodes, edges);
@@ -478,15 +567,17 @@ pub fn sample(index: usize) -> (Vec<Seed>, Vec<Edge>) {
             "保存与重启验收",
         ]
     };
-    let columns = [
-        (0.0, 0.5),
-        (0.0, 1.5),
-        (1.0, 0.0),
-        (1.0, 1.0),
-        (1.0, 2.0),
-        (2.0, 0.5),
-        (2.0, 1.5),
+    let links = vec![
+        (0, 2),
+        (0, 3),
+        (1, 3),
+        (1, 4),
+        (2, 5),
+        (3, 5),
+        (3, 6),
+        (4, 6),
     ];
+    let positions = arrangement(&[0, 1, 2, 3, 4, 5, 6], &links);
     let nodes = titles
         .into_iter()
         .enumerate()
@@ -497,23 +588,11 @@ pub fn sample(index: usize) -> (Vec<Seed>, Vec<Edge>) {
             } else {
                 ["三端", "三端", "Android", "iOS", "鸿蒙", "三端", "三端"][i]
             },
-            origin: pos(columns[i].0 * COL, columns[i].1 * ROW),
+            origin: positions[i],
             value: [100, 100, 92, 47, 23, 0, 0][i],
         })
         .collect();
-    (
-        nodes,
-        vec![
-            (0, 2),
-            (0, 3),
-            (1, 3),
-            (1, 4),
-            (2, 5),
-            (3, 5),
-            (3, 6),
-            (4, 6),
-        ],
-    )
+    (nodes, links)
 }
 
 #[cfg(test)]
@@ -541,16 +620,16 @@ mod tests {
     #[test]
     fn expanded_group_leaves_a_clear_path_and_a_clickable_midpoint() {
         let a = Frame {
-            origin: pos(294., 590.),
+            origin: pos(560., 226.),
             size: pos(WIDTH, HEIGHT),
         };
         let b = Frame {
-            origin: pos(730., 267.),
+            origin: pos(275., 960.),
             size: pos(WIDTH, HEIGHT),
         };
         let group = Frame {
-            origin: pos(294., 178.),
-            size: pos(386., 384.),
+            origin: pos(0., 226.),
+            size: pos(520., 666.),
         };
         let frames = HashMap::from([(4, a), (6, b), (3, group)]);
         let paths = routes(&frames, &[(4, 6)]);
@@ -568,6 +647,37 @@ mod tests {
             (at * 0.5 + a.output() * 0.5).segment_distance(at, a.output()),
             0.
         );
+    }
+
+    #[test]
+    fn layout_centres_sparse_ranks_and_routes_around_intermediate_tasks() {
+        let ids = [4, 8, 19, 24];
+        let links = [(4, 8), (4, 19), (8, 24), (19, 24), (4, 24)];
+        let layout = arrangement(&ids, &links);
+        assert_eq!(
+            layout,
+            [
+                pos(0., 0.),
+                pos(-COL / 2., ROW),
+                pos(COL / 2., ROW),
+                pos(0., ROW * 2.)
+            ]
+        );
+        let frames = HashMap::from_iter(ids.into_iter().zip(layout).map(|(id, origin)| {
+            (
+                id,
+                Frame {
+                    origin,
+                    size: pos(WIDTH, HEIGHT),
+                },
+            )
+        }));
+        for path in routes(&frames, &links) {
+            let (a, b) = path.edge;
+            assert_eq!(path.curves[0].0, frames[&a].output());
+            assert_eq!(path.curves.last().unwrap().3, frames[&b].input());
+            assert!(path.curves[0].1.y > path.curves[0].0.y);
+        }
     }
 
     #[test]

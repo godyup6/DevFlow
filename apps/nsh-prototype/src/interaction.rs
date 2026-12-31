@@ -1,6 +1,7 @@
 use crate::graph::*;
 use crate::workspace::{
-    Board, Edit, Gesture, Graph, MAP_SIZE, PLAN_TOP, Selection, Task, WireControl,
+    Board, CanvasClick, Edit, Gesture, Graph, MAP_SIZE, PLAN_TOP, Selection, Task, Tool, Version,
+    WireControl,
 };
 use nsh_core::{
     element::desktop::{MenuItem, popup_menu_at},
@@ -10,9 +11,7 @@ use nsh_core::{
 impl Graph {
     fn wire_at(self, at: Pos) -> Option<WireControl> {
         let camera = self.camera.get_untracked();
-        if camera.scale < 0.34 || self.hit(camera.world(at)).is_some() {
-            return None;
-        }
+        let scale = camera.wire_button_scale();
         self.routes.with_untracked(|paths| {
             paths
                 .iter()
@@ -22,7 +21,7 @@ impl Graph {
                         .iter()
                         .map(|c| c.screen(camera).distance(at))
                         .fold(f32::INFINITY, f32::min);
-                    (distance <= 9.0).then_some((distance, path))
+                    (distance <= 9.0 * scale).then_some((distance, path))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, path)| {
@@ -31,7 +30,7 @@ impl Graph {
                         tasks.iter().any(|t| {
                             camera
                                 .project(t.snapshot_frame())
-                                .padded(12.0)
+                                .padded(12.0 * scale)
                                 .contains(mid)
                         })
                     });
@@ -57,12 +56,25 @@ impl Board {
         if self.gesture.get_untracked() != Gesture::Idle {
             return;
         }
-        if let Some(control) = self.hover.get_untracked()
-            && at.segment_distance(control.anchor, control.at) <= 17.0
+        let graph = self.graph();
+        let camera = graph.camera.get_untracked();
+        let world = camera.world(at);
+        let hot = graph
+            .hit(world)
+            .or_else(|| graph.append_at(world))
+            .map(|t| t.id);
+        self.hot.set(hot);
+        if hot.is_none()
+            && let Some(control) = self.hover.get_untracked()
+            && at.segment_distance(control.anchor, control.at) <= 17.0 * camera.wire_button_scale()
         {
             return;
         }
-        let mut hit = self.graph().wire_at(at);
+        let mut hit = if hot.is_none() && self.tool.get_untracked() != Tool::Hand {
+            graph.wire_at(at)
+        } else {
+            None
+        };
         if let Some(control) = &mut hit {
             let bounds = self.bounds.get_untracked();
             if !(Frame {
@@ -104,6 +116,9 @@ impl Board {
                     })
                     .on_select(move || self.edit(Edit::Title(task.id))),
                 );
+                items.push(MenuItem::new("节点配置").on_select(move || {
+                    self.show_dialog(crate::flows::Dialog::NodeSettings(task.id))
+                }));
                 if !draft {
                     items.push(MenuItem::new("添加方案").on_select(move || self.new_plan(task)));
                     if task.details.with_untracked(|d| !d.plans.is_empty()) {
@@ -119,7 +134,7 @@ impl Board {
                 }
                 items.push(MenuItem::new("添加后续任务").on_select(move || {
                     let f = task.snapshot_frame();
-                    self.blank(pos(f.end().x + 64.0, f.origin.y), Some(task.id));
+                    self.blank(f.successor(), Some(task.id));
                 }));
                 items.push(MenuItem::new("恢复卡片大小").on_select(move || {
                     graph.checkpoint(graph.snapshot());
@@ -164,25 +179,38 @@ impl Board {
             return false;
         }
         let size = task.snapshot_frame().size;
-        if at.y < PLAN_TOP && at.x >= size.x - 68.0 {
-            self.toggle_plans(task);
-            return true;
-        }
         if at.y < PLAN_TOP {
-            return false;
-        }
-        let index = ((at.y - PLAN_TOP) / details.row()) as usize;
-        if index < details.plans.len() {
-            if !details.expanded {
+            if at.x >= size.x - 65. {
                 self.toggle_plans(task);
-            } else if at.x >= size.x - 78.0 && (at.y - PLAN_TOP) % details.row() >= 42.0 {
-                self.activate(task, index);
+            } else if at.x >= size.x - 95. {
+                self.new_plan(task);
             } else {
-                self.edit(Edit::Plan(task.id, index));
+                return false;
             }
             return true;
         }
-        if details.expanded && at.y >= size.y - 46.0 && at.x < size.x - 20.0 {
+        let mut y = PLAN_TOP;
+        for index in details.order() {
+            let h = details.row_height(index);
+            if at.y < y + h {
+                if !details.expanded {
+                    if details.plans[index].version == Version::Retired && at.x > size.x - 42. {
+                        self.activate(task, index);
+                    } else {
+                        self.toggle_plans(task);
+                    }
+                } else if (at.x - details.action_x(index, size.x)).abs() <= 26.
+                    && (at.y - y - 109.).abs() <= 17.
+                {
+                    self.activate(task, index);
+                } else {
+                    self.edit(Edit::Plan(task.id, index));
+                }
+                return true;
+            }
+            y += h;
+        }
+        if details.expanded && at.y >= size.y - 52. && at.x < size.x - 20. {
             self.new_plan(task);
             return true;
         }
@@ -203,10 +231,11 @@ impl Board {
         self.hover.set(None);
         self.editor.set(None);
         self.input.blur();
-        if let Some(control) = hovered
-            && screen.distance(control.at) <= 15.0
-        {
-            self.insert(control.edge);
+        if self.tool.get_untracked() == Tool::Hand {
+            self.gesture.set(Gesture::Pan {
+                start: screen,
+                camera,
+            });
             return;
         }
         if let Some(task) = graph.hit(world) {
@@ -224,13 +253,13 @@ impl Board {
             if !prior.nodes.contains(&id) {
                 graph.selected.set(Selection::single(id));
             }
-            if camera.scale >= 0.34 && frame.output().distance(world) * camera.scale < 13.0 {
+            if frame.output().distance(world) <= PORT_RADIUS {
                 graph.selected.set(Selection::single(id));
                 self.gesture.set(Gesture::Wire {
                     from: id,
                     end: screen,
                 });
-            } else if camera.scale >= 0.34 && frame.end().distance(world) * camera.scale < 18.0 {
+            } else if frame.end().distance(world) < (18. / camera.scale).clamp(18., 42.) {
                 graph.selected.set(Selection::single(id));
                 self.gesture.set(Gesture::Resize {
                     start: screen,
@@ -240,10 +269,18 @@ impl Board {
             } else {
                 self.gesture.set(Gesture::Move { id, start: screen });
             }
-        } else if shift || self.box_mode.get_untracked() {
+        } else if let Some(task) = graph.append_at(world) {
+            self.blank(task.snapshot_frame().successor(), Some(task.id));
+        } else if let Some(control) = hovered
+            && screen.distance(control.at) <= 15.0 * camera.wire_button_scale()
+        {
+            self.insert(control.edge);
+        } else if shift || self.tool.get_untracked() == Tool::Box {
             self.gesture.set(Gesture::Box {
-                start: screen,
+                anchor: world,
                 end: screen,
+                original: camera,
+                region: None,
             });
         } else if let Some(control) = graph.wire_at(screen) {
             graph.selected.set(Selection::link(control.edge));
@@ -253,6 +290,51 @@ impl Board {
             self.gesture.set(Gesture::Pan {
                 start: screen,
                 camera,
+            });
+        }
+    }
+
+    // The pointer stays in the viewport while the anchor stays on the graph.
+    pub fn pan_marquee(self, seconds: f32) {
+        let Gesture::Box {
+            end,
+            region: Some(region),
+            ..
+        } = self.gesture.get_untracked()
+        else {
+            return;
+        };
+        let size = self.bounds.get_untracked();
+        let graph = self.graph();
+        let camera = graph.camera.get_untracked();
+        let bounds = camera.project(region);
+        let axis = |position: f32, length: f32, start: f32, last: f32, inset: f32| {
+            let edge = 48_f32.min(length / 3.);
+            let distance = position.min(length - position);
+            if distance >= edge {
+                return 0.;
+            }
+            let step = 900. * seconds * (1. - distance / edge).powi(2);
+            if position < edge {
+                step.min((inset - start).max(0.))
+            } else {
+                -step.min((last + 64. - length).max(0.))
+            }
+        };
+        let delta = pos(
+            axis(end.x, size.x, bounds.origin.x, bounds.end().x, 64.),
+            axis(
+                end.y,
+                size.y,
+                bounds.origin.y,
+                bounds.end().y,
+                toolbar_inset(size.x).max(64.),
+            ),
+        );
+        if delta != Pos::default() {
+            batch(|| {
+                graph.camera.update(|c| c.offset = c.offset + delta);
+                self.motion(end);
             });
         }
     }
@@ -268,9 +350,32 @@ impl Board {
                 offset: camera.offset + screen - start,
                 ..camera
             }),
-            Gesture::Box { start, .. } => {
-                self.gesture.set(Gesture::Box { start, end: screen });
-                let area = Frame::between(camera.world(start), world);
+            Gesture::Box {
+                anchor,
+                original,
+                region,
+                ..
+            } => {
+                if region.is_none() && screen.distance(original.screen(anchor)) < 3. {
+                    return;
+                }
+                let size = self.bounds.get_untracked();
+                let end = pos(screen.x.clamp(0., size.x), screen.y.clamp(0., size.y));
+                let region = region.or_else(|| {
+                    graph.tasks.with_untracked(|tasks| {
+                        tasks
+                            .iter()
+                            .map(|t| t.snapshot_frame())
+                            .reduce(Frame::union)
+                    })
+                });
+                self.gesture.set(Gesture::Box {
+                    anchor,
+                    end,
+                    original,
+                    region,
+                });
+                let area = Frame::between(anchor, camera.world(end));
                 let nodes = graph.tasks.with_untracked(|tasks| {
                     tasks
                         .iter()
@@ -331,6 +436,27 @@ impl Board {
         }
     }
 
+    fn double_click(self, at: Pos, task: Option<usize>) -> bool {
+        let now = nsh_core::time::now();
+        if let Some(first) = self.last_click.replace(None)
+            && first.task == task
+            && first.at.distance(at) < 6.
+            && now.saturating_duration_since(first.time).as_millis() < 500
+        {
+            if task.is_none() {
+                self.graph().selected.set(first.prior);
+            }
+            return true;
+        }
+        self.last_click.replace(Some(CanvasClick {
+            at,
+            time: now,
+            task,
+            prior: self.prior_selection.with(|s| s.clone()),
+        }));
+        false
+    }
+
     pub fn release(self, screen: Pos) {
         self.motion(screen);
         let graph = self.graph();
@@ -339,7 +465,13 @@ impl Board {
         let gesture = self.gesture.get_untracked();
         self.gesture.set(Gesture::Idle);
         match gesture {
-            Gesture::Pan { .. } => graph.selected.set(Selection::default()),
+            Gesture::Pan { start, .. } if self.tool.get_untracked() != Tool::Hand => {
+                if screen.distance(start) < 3. && self.double_click(screen, None) {
+                    self.blank(world - pos(WIDTH, HEIGHT) * 0.5, None);
+                } else {
+                    graph.selected.set(Selection::default());
+                }
+            }
             Gesture::Move { .. } | Gesture::Resize { .. } => {
                 if let Some(before) = self.drag_start.replace(None) {
                     if matches!(gesture, Gesture::Resize { .. }) {
@@ -352,12 +484,27 @@ impl Board {
                     && let Some(task) = graph.find(id)
                 {
                     graph.selected.set(Selection::single(id));
-                    if camera.scale >= 0.34 {
-                        self.plan_action(task, world - task.snapshot_frame().origin);
+                    let frame = task.snapshot_frame();
+                    let at = world - frame.origin;
+                    let group = task.details.with_untracked(|d| !d.plans.is_empty());
+                    let title = at.x >= 46.
+                        && at.y <= PLAN_TOP
+                        && at.x < frame.size.x - if group { 95. } else { 42. };
+                    let configure = task.phase.get_untracked() == Phase::Draft
+                        && at.y >= frame.size.y - 42.
+                        && at.x < 100.;
+                    if configure || title && self.double_click(screen, Some(id)) {
+                        self.edit(Edit::Title(id));
+                    } else {
+                        self.plan_action(task, at);
                     }
                 } else if let Gesture::Resize { task, .. } = gesture {
                     let details = task.details.get_untracked();
-                    let inset = if details.plans.is_empty() { 36.0 } else { 80.0 };
+                    let inset = if details.plans.is_empty() {
+                        90.0
+                    } else {
+                        150.0
+                    };
                     let required = measure_text("600 16px system-ui", &details.title).0 + inset;
                     let width = (required - details.minimum().x).clamp(0.0, 480.0);
                     graph.checkpoint(graph.snapshot());
@@ -377,7 +524,7 @@ impl Board {
                     })
                     .contains(screen)
                 {
-                    self.blank(world - pos(0.0, HEIGHT * 0.5), Some(from));
+                    self.blank(world - pos(WIDTH * 0.5, 0.), Some(from));
                 } else if graph.hit(world).is_none() {
                     self.hint.set(String::new());
                 }
@@ -388,6 +535,7 @@ impl Board {
     }
 
     pub fn cancel(self) {
+        self.last_click.replace(None);
         let graph = self.graph();
         if let Some(state) = self.drag_start.replace(None) {
             graph.restore(state);
@@ -397,10 +545,13 @@ impl Board {
             | Gesture::Navigate {
                 original: camera, ..
             } => graph.camera.set(camera),
-            Gesture::Box { .. }
-            | Gesture::Move { .. }
-            | Gesture::Resize { .. }
-            | Gesture::Wire { .. } => {
+            Gesture::Box { original, .. } => {
+                graph.camera.set(original);
+                graph
+                    .selected
+                    .set(self.prior_selection.with(|sel| sel.clone()));
+            }
+            Gesture::Move { .. } | Gesture::Resize { .. } | Gesture::Wire { .. } => {
                 graph
                     .selected
                     .set(self.prior_selection.with(|sel| sel.clone()));
@@ -410,6 +561,7 @@ impl Board {
         self.gesture.set(Gesture::Idle);
         self.hint.set(String::new());
         self.hover.set(None);
+        self.hot.set(None);
         self.target.set(None);
     }
 
@@ -428,12 +580,37 @@ impl Board {
             when: nsh_core::keymap::When::NotEditing,
             ..Default::default()
         };
-        on_key_with("mod+z", options, move |_| self.undo(false));
-        on_key_with("mod+shift+z", options, move |_| self.undo(true));
-        on_key_with("mod+a", options, move |_| self.select_all());
+        let bind = move |key: &str, action: fn(Board)| {
+            on_key_with(key, options, move |_| {
+                if self.dialog.get_untracked().is_none() {
+                    action(self);
+                }
+            });
+        };
+        bind("mod+z", |b| b.undo(false));
+        bind("mod+shift+z", |b| b.undo(true));
+        bind("mod+a", Board::select_all);
+        bind("mod+s", Board::save_snapshot);
+        bind("f2", |board| {
+            if let Some(task) = board.graph().current() {
+                board.edit(Edit::Title(task.id));
+            }
+        });
         for key in ["backspace", "delete"] {
-            on_key_with(key, options, move |_| self.remove());
+            bind(key, Board::remove);
         }
+        on_key_with(
+            "mod+k",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..options
+            },
+            move |_| {
+                if self.dialog.get_untracked().is_none() {
+                    self.show_dialog(crate::flows::Dialog::Search);
+                }
+            },
+        );
         on_key_with(
             "escape",
             KeyOptions {
@@ -441,11 +618,15 @@ impl Board {
                 ..options
             },
             move |_| {
+                if self.dialog.get_untracked().is_some() {
+                    self.dialog.set(None);
+                    return;
+                }
                 if self.gesture.get_untracked() == Gesture::Idle
                     && self.editor.get_untracked().is_none()
                 {
                     self.graph().selected.set(Selection::default());
-                    self.box_mode.set(false);
+                    self.tool.set(Tool::Select);
                 }
                 self.editor.set(None);
                 self.cancel();

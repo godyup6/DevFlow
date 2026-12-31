@@ -3,8 +3,12 @@ use nsh_platform_macos as platform;
 mod canvas;
 mod cards;
 mod chrome;
+mod flows;
 mod graph;
+mod icons;
 mod interaction;
+mod projects;
+mod runs;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -17,12 +21,14 @@ pub fn Workspace() -> impl IntoElement {
     let overview = std::env::args().any(|a| a == "--probe-all");
     let probe = overview || std::env::args().any(|a| a == "--probe");
     let board = workspace::Board::new(probe || std::env::args().any(|a| a == "--stress"));
+    set_interval(Duration::from_secs(2), move || board.advance_runs());
     let last_tick = stored(nsh_core::time::now());
     let pending = stored(0_u128);
     set_interval(Duration::from_millis(20), move || {
         let now = nsh_core::time::now();
         let elapsed = now.saturating_duration_since(last_tick.replace(now));
-        if !board.running.get_untracked() {
+        board.pan_marquee(elapsed.as_secs_f32().min(0.05));
+        if !board.running.get_untracked() || !untracked(|| board.has_active_flow()) {
             return;
         }
         // Count elapsed periods across delayed timer wakes. Limit catch-up
@@ -76,6 +82,10 @@ pub fn Workspace() -> impl IntoElement {
         });
     }
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
+    let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
+    title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+    title_bar.height = Some(px(54.));
+    attributes.title_bar = Some(title_bar);
     attributes.min_size = Some(Some(size(px(990.0), px(650.0))));
     nsh_core::element::desktop::window()
         .id("main")
