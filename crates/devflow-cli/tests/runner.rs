@@ -2838,6 +2838,9 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
             grep -q 'assistanceCorrection' prompt || exit 5
             touch corrected
             echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"browser_test\",\"command\":[\"--password=private\"],\"reason\":\"EPERM\",\"checkpoint\":\"已完成编译\"}}"}}'
+        elif test "SCENARIO" = local && ! test -f checkpoint; then
+            touch checkpoint
+            echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"local_build\",\"command\":[\"tool\",\"build\"],\"reason\":\"EPERM\",\"checkpoint\":\"已离线准备\",\"networkScope\":\"local\"}}"}}'
         elif test "SCENARIO" = dependencies && ! test -f checkpoint; then
             touch checkpoint
             echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"dependency_install\",\"command\":[\"tool\",\"install\"],\"reason\":\"EPERM\",\"checkpoint\":\"已核对锁文件\",\"capabilities\":[\"filesystem_write\"]}}"}}'
@@ -2851,7 +2854,19 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
             printf '%s%s%s%s%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"permission_request\",\"permission\":{\"operation\":\"browser_test\",\"command\":[\"node\",\"' "$cache" '/playwright\"],\"reason\":\"EPERM\",\"checkpoint\":\"' "$cache" '\"}}"}}'
             echo '{"type":"turn.completed"}'
             exit 1
+        elif test -f checkpoint && test "SCENARIO" = recover; then
+            grep -q '11 samples' prompt || exit 5
+            if ! test -f diagnosed; then
+                touch diagnosed
+                echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"failed\",\"summary\":\"IME unavailable\",\"pendingScenarios\":[\"keyboard\"],\"evidence\":[\"focus trace\"],\"recovery\":{\"askMain\":true}}"}}'
+            else
+                grep -q 'switch IME' prompt || exit 6
+                echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"completed\",\"summary\":\"retested\",\"completedScenarios\":[\"keyboard\"],\"evidence\":[\"11 samples and new trace\"]}"}}'
+            fi
         elif test -f checkpoint; then
+            if test "SCENARIO" = dependencies && test -n "$CLANG_MODULE_CACHE_PATH"; then
+                printf '%s\n' "$XDG_CACHE_HOME" > retry-cache
+            fi
             echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"status\":\"completed\",\"summary\":\"续作完成\",\"evidence\":[\"已核对报告\"]}"}}'
         else
             touch checkpoint
@@ -2859,7 +2874,15 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
         fi
         echo '{"type":"turn.completed"}';;
     *) exit 1;;"#);
-    let script = if scenario == "legacy-network" {
+    let script = if matches!(scenario, "device" | "recover") {
+        script
+            .replace("browser_test", "android_device_test")
+            .replace(r#"\"browser_launch\""#, r#"\"device_access\""#)
+            .replace(
+                r#"\"network\"]"#,
+                r#"\"network\"],\"networkScope\":\"local\""#,
+            )
+    } else if scenario == "legacy-network" {
         script
     } else {
         script.replace(r#",\"network\""#, "")
@@ -2914,6 +2937,18 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
         "set-policy",
         "--assistance",
         &policy.to_string(),
+        "--enhancement",
+        if scenario == "recover" {
+            "swarm"
+        } else {
+            "normal"
+        },
+        "--mode",
+        if scenario == "recover" {
+            "auto"
+        } else {
+            "semi"
+        },
     ]);
     let result = cli.run(&[
         "workflow",
@@ -2955,6 +2990,109 @@ fn assistance_scenario(policy: Value, isolated: bool, scenario: &str) -> (Cli, S
 }
 
 #[test]
+fn recovery_keeps_worktree_session_and_evidence_across_foreground_and_coordinator() {
+    let (cli, run, id) = assistance_scenario(json!({"allowDeviceTests":true}), true, "recover");
+    let main = |args: &[&str]| original_thread(&cli, SESSION, args);
+    let mut db = cli.db();
+    let before = db.run(&run).unwrap();
+    main(&["session", "claim", "--request-id", &id]);
+    main(&[
+        "permission",
+        "approve",
+        "--request-id",
+        &id,
+        "--note",
+        "device",
+    ]);
+    let claim = main(&["task", "assist-claim", "--request-id", &id]);
+    assert_eq!(claim["payload"]["recovery"]["canRetryForeground"], true);
+    let submit = |report: Value| {
+        main(&[
+            "task",
+            "assist-submit",
+            "--request-id",
+            &id,
+            "--input",
+            &cli.input(report),
+        ])
+    };
+    let mut failure = json!({"status":"failed","summary":"IME did not open","evidence":["11 samples"],
+        "completedScenarios":["gesture"],"pendingScenarios":["keyboard","navigation"],
+        "recovery":{"strategy":"check focus and continue navigation"}});
+    let retry = submit(failure.clone());
+    assert_eq!(retry["status"], "assisting");
+    assert_eq!(retry["nextAction"], "retry_foreground");
+    assert_eq!(submit(failure.clone())["replayed"], true);
+    failure["completedScenarios"] = json!(["navigation"]);
+    failure["pendingScenarios"] = json!(["keyboard"]);
+    failure.as_object_mut().unwrap().remove("recovery");
+    let failed = submit(failure.clone());
+    assert_eq!(failed["result"]["resumeDevelopment"], true);
+    assert_eq!(submit(failure)["replayed"], true);
+    let start = Instant::now();
+    let request = loop {
+        if let Some(turn) = db
+            .session_inbox(Some(SESSION))
+            .unwrap()
+            .into_iter()
+            .find(|r| r["kind"] == "coordinate")
+        {
+            break turn["requestId"].as_str().unwrap().to_owned();
+        }
+        let row = db.run(&run).unwrap();
+        assert!(
+            row["status"] == "claimed" && start.elapsed() < Duration::from_secs(8),
+            "{} {}",
+            row["progress"],
+            row["result"]
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let turn = db.session_claim(&request, SESSION, None).unwrap();
+    let message = &turn["payload"]["context"]["messages"][0];
+    assert_eq!(message["kind"], "recovery");
+    assert_eq!(message["pendingScenarios"], json!(["keyboard"]));
+    restart_assistance_worker(&cli, &run);
+    let reply =
+        json!({"summary":"retain evidence","replies":[{"id":message["id"],"text":"switch IME"}]});
+    let receipt = db
+        .session_reply(&request, SESSION, None, reply.clone())
+        .unwrap();
+    assert_eq!(receipt["resumed"][0], message["id"]);
+    assert_eq!(
+        db.session_reply(&request, SESSION, None, reply).unwrap(),
+        receipt
+    );
+    let row = wait(&cli, &run, "review");
+    assert_eq!(row["workspace"], before["workspace"]);
+    assert_eq!(row["attempt"], before["attempt"]);
+    assert_eq!(row["generation"], 1);
+    assert_eq!(row["repairs"], 0);
+    let context = db.run_context(&run).unwrap();
+    assert_eq!(context["recovery"]["remaining"], 0);
+    assert_eq!(context["recovery"]["foregroundRemaining"], 1);
+    let events = db.run_events(&run, 0).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e["kind"].as_str(), Some("failed" | "failure_notice")))
+    );
+    let root = std::path::Path::new(
+        row["workspace"]["bindings"][0]["directory"]
+            .as_str()
+            .unwrap(),
+    );
+    let calls = fs::read_to_string(root.join("invocations")).unwrap();
+    assert_eq!(
+        calls
+            .matches(&format!("resume {BACKGROUND_THREAD}"))
+            .count(),
+        2
+    );
+    assert!(!calls.contains("network_access=true"));
+}
+
+#[test]
 fn assistance_resumes_original_thread_only_after_foreground_evidence() {
     let (cli, run, id) = assistance_fixture(json!({}));
     let before = cli.db().run(&run).unwrap();
@@ -2965,7 +3103,15 @@ fn assistance_resumes_original_thread_only_after_foreground_evidence() {
     );
     let main = |args: &[&str]| original_thread(&cli, SESSION, args);
     let claim = ["session", "claim", "--request-id", &id];
-    assert_eq!(main(&claim)["replayed"], false);
+    let receipt = main(&claim);
+    assert_eq!(receipt["replayed"], false);
+    assert_eq!(receipt["nextAction"], "review_foreground");
+    assert!(receipt["timing"]["remainingSeconds"].as_i64().unwrap() > 1700);
+    assert_eq!(main(&["permission", "list", "--mine"])[0]["requestId"], id);
+    assert_eq!(
+        original_thread(&cli, BACKGROUND_THREAD, &["permission", "list", "--mine"]),
+        json!([])
+    );
     assert_eq!(main(&claim)["replayed"], true);
     main(&[
         "permission",
@@ -2978,6 +3124,19 @@ fn assistance_resumes_original_thread_only_after_foreground_evidence() {
     let claim = ["task", "assist-claim", "--request-id", &id];
     assert_eq!(main(&claim)["status"], "assisting");
     assert_eq!(main(&claim)["replayed"], true);
+    let check = ["task", "assist-heartbeat", "--if-due", "--request-id", &id];
+    let idle = main(&check);
+    assert_eq!(idle["timing"]["heartbeatDue"], false);
+    assert!(idle["payload"]["lastHeartbeat"].is_null());
+    let sql = rusqlite::Connection::open(cli.0.path().join("test.db")).unwrap();
+    sql.execute("UPDATE session_requests SET payload=json_set(payload,'$.claimedAt',unixepoch()-601) WHERE id=?",[&id]).unwrap();
+    let renewed = main(&check);
+    assert!(renewed["payload"]["lastHeartbeat"].is_number());
+    assert!(renewed["timing"]["heartbeatInSeconds"].as_i64().unwrap() > 590);
+    assert_eq!(
+        main(&check)["payload"]["lastHeartbeat"],
+        renewed["payload"]["lastHeartbeat"]
+    );
     assert_eq!(cli.db().run(&run).unwrap()["status"], "claimed");
     let input=cli.input(json!({"status":"completed","summary":"浏览器启动成功","evidence":[{"command":"node test.js","exitCode":0}]}));
     let submit = [
@@ -3150,6 +3309,201 @@ fn assistance_network_is_limited_to_the_next_isolated_process() {
     assert!(calls.next().unwrap().contains("network_access=true"));
     assert!(calls.next().is_none());
     assert!(!cli.0.path().join("client/checkpoint").exists());
+}
+
+#[test]
+fn swarm_status_can_renew_only_the_bound_lead_while_watching() {
+    let cli = Cli::new();
+    fs::write(cli.0.path().join("Cargo.toml"), "[workspace]").unwrap();
+    let receipt = original_thread(
+        &cli,
+        SESSION,
+        &[
+            "swarm",
+            "it",
+            "测试",
+            "--root",
+            cli.0.path().to_str().unwrap(),
+            "--mode",
+            "manual",
+            "--request-id",
+            "start",
+        ],
+    );
+    let id = receipt["workflow"].as_str().unwrap();
+    let status = original_thread(
+        &cli,
+        SESSION,
+        &["swarm", "status", "--id", id, "--keep-online", "--native"],
+    );
+    let host = &status["workflows"][0]["coordination"][0];
+    assert_eq!(host["native"], true);
+    assert!(host["hostRemainingSeconds"].as_i64().unwrap() > 80);
+    let denied = std::process::Command::new(env!("CARGO_BIN_EXE_devflow"))
+        .env("CODEX_THREAD_ID", BACKGROUND_THREAD)
+        .current_dir(cli.0.path())
+        .args([
+            "--db",
+            "test.db",
+            "--json",
+            "swarm",
+            "status",
+            "--id",
+            id,
+            "--keep-online",
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let report = cli.run(&["swarm", "status", "--id", id]);
+    assert_eq!(report["workflows"][0]["coordination"][0]["native"], true);
+}
+
+#[test]
+fn assistance_scoped_network_requires_explicit_process_authority() {
+    use devflow_core::AssistanceAction::Network;
+    for (scope, scenario) in [("local", "local"), ("dependencies", "blocked")] {
+        let (cli, run, id) =
+            assistance_scenario(json!({"backgroundNetwork":[scope]}), true, scenario);
+        let receipt = original_thread(&cli, SESSION, &["session", "claim", "--request-id", &id]);
+        assert_eq!(receipt["nextAction"], "approve_network");
+        assert_eq!(receipt["payload"]["mainCanNetwork"], true);
+        let approve = [
+            "permission",
+            "approve",
+            "--network",
+            "--request-id",
+            &id,
+            "--note",
+            "仅本轮完整联网",
+        ];
+        let result = original_thread(&cli, SESSION, &approve);
+        assert_eq!(result["result"]["access"], "full_process");
+        assert_eq!(result["result"]["networkScope"], scope);
+        assert_eq!(original_thread(&cli, SESSION, &approve)["replayed"], true);
+        let row = wait(&cli, &run, "review");
+        assert_eq!(row["execution"]["taskNetworkAccess"], false);
+        let root = std::path::Path::new(
+            row["workspace"]["bindings"][0]["directory"]
+                .as_str()
+                .unwrap(),
+        );
+        let calls = fs::read_to_string(root.join("invocations")).unwrap();
+        assert_eq!(calls.matches("network_access=true").count(), 1);
+        assert_eq!(
+            calls
+                .matches(&format!("resume {BACKGROUND_THREAD}"))
+                .count(),
+            1
+        );
+        assert!(
+            !row["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["sessionId"] == SESSION)
+        );
+    }
+    let (cli, run, id) = assistance_scenario(
+        json!({"foregroundNetwork":["local"],"allowNetwork":true,"backgroundNetwork":["dependencies"]}),
+        true,
+        "local",
+    );
+    let mut db = cli.db();
+    let receipt = original_thread(&cli, SESSION, &["session", "claim", "--request-id", &id]);
+    assert_eq!(receipt["nextAction"], "review_foreground");
+    assert_eq!(receipt["payload"]["canConfirmNetwork"], true);
+    let action = || Network {
+        note: "本轮联网".into(),
+    };
+    assert!(
+        db.decide_assistance(&id, Some(&SESSION.into()), action())
+            .is_err()
+    );
+    db.decide_assistance(&id, None, action()).unwrap();
+    wait(&cli, &run, "review");
+}
+
+#[test]
+fn assistance_device_tests_have_a_scoped_foreground_grant() {
+    use devflow_core::AssistanceAction::*;
+    for enabled in [false, true] {
+        let (cli, run, id) = assistance_scenario(
+            json!({"allowDeviceTests":enabled, "backgroundNetwork":["local"]}),
+            true,
+            "device",
+        );
+        let mut db = cli.db();
+        let actor = SESSION.into();
+        let receipt = original_thread(&cli, SESSION, &["session", "claim", "--request-id", &id]);
+        assert_eq!(receipt["payload"]["mainCanNetwork"], false);
+        assert_eq!(receipt["payload"]["mainCanForeground"], enabled);
+        let approved = db.decide_assistance(
+            &id,
+            Some(&actor),
+            Approve {
+                note: "核对设备测试".into(),
+            },
+        );
+        if enabled {
+            assert_eq!(receipt["nextAction"], "review_foreground");
+            assert_eq!(approved.unwrap()["status"], "approved");
+            db.decide_assistance(&id, Some(&actor), Claim).unwrap();
+            db.decide_assistance(&id,Some(&actor),Submit{report:json!({
+                "status":"completed","summary":"完成","evidence":["设备测量"],"networkScope":"local","networkUsed":true
+            })}).unwrap();
+            wait(&cli, &run, "review");
+        } else {
+            assert_eq!(receipt["nextAction"], "escalate_or_reject");
+            assert!(approved.is_err());
+            db.decide_assistance(
+                &id,
+                Some(&actor),
+                Reject {
+                    note: "未授权".into(),
+                },
+            )
+            .unwrap();
+            wait(&cli, &run, "failed");
+        }
+    }
+}
+
+#[test]
+fn assistance_cache_retry_is_temporary_and_stays_offline() {
+    let (cli, run, id) = assistance_scenario(json!({}), true, "dependencies");
+    let receipt = original_thread(&cli, SESSION, &["session", "claim", "--request-id", &id]);
+    assert_eq!(receipt["nextAction"], "retry_cache");
+    original_thread(
+        &cli,
+        SESSION,
+        &[
+            "permission",
+            "approve",
+            "--request-id",
+            &id,
+            "--background",
+            "--note",
+            "仅重试缓存写入",
+        ],
+    );
+    let row = wait(&cli, &run, "review");
+    let root = std::path::Path::new(
+        row["workspace"]["bindings"][0]["directory"]
+            .as_str()
+            .unwrap(),
+    );
+    let cache = fs::read_to_string(root.join("retry-cache")).unwrap();
+    assert!(cache.contains("devflow-build-"));
+    assert!(!std::path::Path::new(cache.trim()).exists());
+    assert!(
+        fs::read_to_string(root.join("prompt"))
+            .unwrap()
+            .contains("buildCacheDir")
+    );
+    let calls = fs::read_to_string(root.join("invocations")).unwrap();
+    assert!(calls.contains(cache.trim()));
+    assert_eq!(calls.matches("network_access=false").count(), 2);
 }
 
 #[test]
@@ -3359,11 +3713,24 @@ fn assistance_adds_a_dependency_review_and_recovers_only_the_child_after_restart
         },
     )
     .unwrap();
-    assert!(
-        db.confirmation_preview(child, &BACKGROUND_THREAD.into())
-            .is_err()
+    // A queued prompt from an older worker may still call the legacy CLI.
+    // It must return immediately and leave the decision with the desktop.
+    let legacy = original_thread(
+        &cli,
+        SESSION,
+        &[
+            "permission",
+            "confirm",
+            "--request-id",
+            child,
+            "--decision",
+            "foreground",
+        ],
     );
-    let snapshot = db.confirmation_preview(child, &actor).unwrap();
+    assert_eq!(legacy["status"], "user");
+    assert_eq!(legacy["nextAction"], "wait_user");
+    assert_eq!(legacy["confirmed"], false);
+    assert!(db.session_get(child, BACKGROUND_THREAD).is_err());
     let approval = || Approve {
         note: "仅本次下载依赖".into(),
     };
@@ -3371,20 +3738,10 @@ fn assistance_adds_a_dependency_review_and_recovers_only_the_child_after_restart
         db.decide_assistance(child, Some(&actor), approval())
             .is_err()
     );
-    let mut changed = snapshot.clone();
-    changed["payload"]["permission"]["command"] = json!(["other"]);
-    assert!(db.confirm_assistance(&changed, &actor, approval()).is_err());
-    let confirmed = db
-        .confirm_assistance(&snapshot, &actor, approval())
-        .unwrap();
-    assert_eq!(
-        confirmed["payload"]["decision"]["confirmedVia"],
-        "native_dialog"
-    );
-    assert!(
-        db.confirm_assistance(&snapshot, &actor, approval())
-            .is_err()
-    );
+    let confirmed = db.decide_assistance(child, None, approval()).unwrap();
+    assert_eq!(confirmed["payload"]["decision"]["source"], "user");
+    assert_eq!(confirmed["status"], "created");
+    db.session_claim(child, SESSION, None).unwrap();
     db.decide_assistance(child, Some(&actor), Claim).unwrap();
     restart_assistance_worker(&cli, &run);
     assert_eq!(db.run(&run).unwrap()["assistance"]["requestId"], child);

@@ -30,20 +30,28 @@ impl Graph {
                     "note":plan.note, "draft":plan.draft, "targets":targets, "base":plan.base
                 })
             }).collect();
-            json!({
+            let mut entry = json!({
                 "id":node.id, "name":node.name, "agent":node.agent, "checks":node.checks,
                 "goal":node.goal(), "requirements":node.requirements, "materials":node.materials,
                 "acceptance":node.extra.get("acceptance"), "taskNetwork":node.extra.get("taskNetwork"),
                 "targetRoles":node.target_roles, "targetDirectories":node.target_directories,
                 "solution":node.extra.get("solution"), "unconfigured":node.unconfigured,
                 "plans":plans, "live":node.live
-            })
+            });
+            if let Some(mode) = node.extra.get("worktreeMode") {
+                entry["worktreeMode"] = mode.clone();
+            }
+            entry
         }).collect();
-        json!({
+        let mut canvas = json!({
             "id":self.id, "name":self.name, "type":planning.name,
             "categoryId":planning.id, "splitRule":planning.rule,
             "nodes":nodes, "edges":self.edges, "platforms":self.platforms, "roles":self.roles
-        })
+        });
+        if let Some(mode) = self.extra.get("worktreeMode") {
+            canvas["worktreeMode"] = mode.clone();
+        }
+        canvas
     }
 
     pub(crate) fn matches_composer_canvas(&self, context: &Value, config: &ProjectConfig) -> bool {

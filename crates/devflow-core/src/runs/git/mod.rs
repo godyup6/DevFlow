@@ -1,4 +1,12 @@
+mod cleanup;
 mod diff;
+mod eligibility;
+mod restore;
+mod reuse;
+pub use cleanup::{
+    clean_accepted_worktrees, clean_after_acceptance, clean_failed_worktrees, worktree_storage,
+};
+pub(super) use cleanup::{cleanup_lock, retire_failed_worktrees};
 mod integrate;
 mod journal;
 mod recheck;
@@ -34,6 +42,12 @@ struct Checkout {
     incoming: Option<staging::Incoming>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloned_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reused_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_out: Option<String>,
     root: PathBuf,
     directories: Vec<PathBuf>,
 }
@@ -85,6 +99,9 @@ impl Checkout {
             root: PathBuf::new(),
             directories: vec![],
             staged: false,
+            cloned_bytes: None,
+            reused_from: None,
+            checked_out: None,
             incoming: None,
             conflicts: vec![],
         })
@@ -195,6 +212,9 @@ pub(super) fn split_snapshot(row: &Value) -> Result<Value> {
 
 pub(super) fn reserve_previous(tx: &rusqlite::Transaction, old: &Value, id: &str) -> Result<()> {
     let new = super::run_by_id(tx, id)?;
+    if old["workspaceRemoved"] == true {
+        return Err(Error::invalid("原工作区已回收，请选择全新重试"));
+    }
     if old["status"] != "failed"
         || old["phase"] != "develop"
         || old["input"]["gitManaged"] != true
@@ -250,12 +270,117 @@ fn validate_resume(checkout: &Checkout) -> Result<()> {
     Ok(())
 }
 
+// The environment check runs after checkout. Check the destination volume
+// first, including the size of the actual frozen commit and small-file overhead.
+fn check_space(folder: &Path, repository: &Path, start: &str, reserve: u64) -> Result<()> {
+    let mib = 1024 * 1024;
+    let free_mb = devflow_host::available_bytes(folder)? / mib;
+    let mut minimum = reserve;
+    if free_mb >= reserve {
+        let tree = repo::bytes(repository, &["ls-tree", "-rlz", start])?;
+        let mut bytes = 0u64;
+        for record in tree.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let header = record.split(|b| *b == b'\t').next().ok_or(Error::Stale)?;
+            let size = std::str::from_utf8(header)
+                .ok()
+                .and_then(|s| s.split_ascii_whitespace().nth(3))
+                .ok_or(Error::Stale)?;
+            if size != "-" {
+                let len = size.parse::<u64>().map_err(|_| Error::Stale)?;
+                bytes = bytes.saturating_add(len.div_ceil(4096).saturating_mul(4096));
+            }
+        }
+        minimum += bytes.div_ceil(mib);
+    }
+    if free_mb < minimum {
+        return Err(Error::invalid(format!(
+            "磁盘空间不足 · {} 剩余 {free_mb} MiB，需要 {minimum} MiB",
+            folder.display()
+        )));
+    }
+    Ok(())
+}
+
+// A failed multi-repository preparation or a lost lease must not leave
+// unpublished copies. Never include a reused checkout or force removal.
+#[derive(Default)]
+struct PendingCheckouts(Vec<(PathBuf, PathBuf)>);
+
+impl PendingCheckouts {
+    fn add(
+        &mut self,
+        checkout: &mut Checkout,
+        start: &str,
+        development: &Value,
+        folder: &Path,
+        parent: &Path,
+        index: usize,
+    ) -> Result<()> {
+        let reserve = development["bindings"]
+            .as_array()
+            .ok_or(Error::Stale)?
+            .iter()
+            .filter(|b| {
+                b["role"] != "仅参考" && b["repository"].as_str() == checkout.repository.to_str()
+            })
+            .map(|b| {
+                b["minFreeMb"]
+                    .as_u64()
+                    .unwrap_or(u64::from(super::environment::WORKTREE_RESERVE_MB))
+                    .max(1)
+            })
+            .max()
+            .ok_or(Error::Stale)?;
+        check_space(folder, &checkout.repository, start, reserve)?;
+        fs::create_dir_all(parent)?;
+        if devflow_host::canonicalize(parent)? != parent {
+            return Err(Error::invalid("隔离目录包含重定向，请检查配置"));
+        }
+        let root = parent.join(format!("repo-{}-{}", index + 1, Uuid::new_v4()));
+        repo::git(
+            &checkout.repository,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                root.to_str().ok_or(Error::Stale)?,
+                start,
+            ],
+        )?;
+        self.0.push((checkout.repository.clone(), root.clone()));
+        checkout.root = root;
+        checkout.reused_from = None;
+        checkout.checked_out = Some(start.to_owned());
+        checkout.validate()?;
+        checkout.conflicts.clear();
+        #[cfg(target_os = "macos")]
+        {
+            checkout.cloned_bytes = repo::share_checkout(&checkout.repository, &checkout.root);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingCheckouts {
+    fn drop(&mut self) {
+        for (repository, root) in &self.0 {
+            if let Some(path) = root.to_str() {
+                let _ = repo::git(repository, &["worktree", "remove", path]);
+            }
+        }
+    }
+}
+
 fn prepare(
     row: &Value,
-    db: &Path,
+    store: &Store,
     owner: &Ownership,
     resume: Option<Workspace>,
+    pending: &mut PendingCheckouts,
+    reservation: &mut Option<fs::File>,
 ) -> Result<Workspace> {
+    let db = store.database_path()?;
     let development = &row["input"]["context"]["development"];
     let mut bindings = development["bindings"].clone();
     let folder = match development["worktreeDir"].as_str().unwrap_or("").trim() {
@@ -331,10 +456,6 @@ fn prepare(
     }
     let run = row["run"].as_str().ok_or(Error::Stale)?;
     let parent = folder.join(run).join(&owner.attempt);
-    fs::create_dir_all(&parent)?;
-    if devflow_host::canonicalize(&parent)? != parent {
-        return Err(Error::invalid("隔离目录包含重定向，请检查配置"));
-    }
     let check = recheck::IntegrationCheck::from_row(row)?;
     for (index, checkout) in checkouts.values_mut().enumerate() {
         if let Some(workspace) = &resume {
@@ -344,6 +465,12 @@ fn prepare(
                 .find(|r| r.repository == checkout.repository)
                 .ok_or(Error::Stale)?;
             validate_resume(prior)?;
+            cleanup::check_owner(
+                store,
+                row["retryOf"].as_str().ok_or(Error::Stale)?,
+                prior,
+                false,
+            )?;
             if prior.base != checkout.base
                 || prior.target_head != checkout.target_head
                 || prior.branch != checkout.branch
@@ -354,11 +481,12 @@ fn prepare(
                 return Err(Error::invalid("原工作区与本次任务不匹配，请选择全新重试"));
             }
             checkout.root.clone_from(&prior.root);
+            checkout.checked_out.clone_from(&prior.checked_out);
+            checkout.cloned_bytes = prior.cloned_bytes;
             checkout.conflicts.clone_from(&prior.conflicts);
             continue;
         }
-        // A replacement lease works on a new copy. Late edits in the previous
-        // generation cannot be included in the new owner's submission.
+        let prior = checkout.clone();
         let snapshot = row["result"]["git"].as_array().and_then(|items| {
             items
                 .iter()
@@ -405,25 +533,30 @@ fn prepare(
                 .to_string();
             commit.to_string()
         } else if first {
+            if row["input"]["worktreeMode"] == "shared" {
+                reuse::refresh_base(store, row, checkout)?;
+            }
             checkout.base.clone()
         } else {
-            checkout.capture(run)?
+            // A handoff continues the same working copy, including local edits.
+            reuse::continue_work(store, row, checkout, &folder)?;
+            continue;
         };
-        let root = parent.join(format!("repo-{}-{}", index + 1, Uuid::new_v4()));
-        repo::git(
-            &checkout.repository,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                root.to_str().ok_or(Error::Stale)?,
+        if first {
+            if !reuse::adopt(store, row, checkout, &folder, &start, reservation)? {
+                pending.add(checkout, &start, development, &folder, &parent, index)?;
+            }
+        } else {
+            reuse::continue_work(store, row, &prior, &folder)?;
+            let archive = snapshot.ok_or(Error::Stale)?;
+            reuse::transition(
+                &prior,
+                archive["commit"].as_str().ok_or(Error::Stale)?,
                 &start,
-            ],
-        )?;
-        checkout.root = root;
-        checkout.validate()?;
-        checkout.conflicts.clear();
+            )?;
+            checkout.checked_out = Some(start);
+            checkout.conflicts.clear();
+        }
         if first && let Some(incoming) = &checkout.incoming {
             checkout.conflicts = incoming.apply(checkout, development)?;
         }
@@ -461,14 +594,29 @@ impl Store {
         if row["input"]["gitManaged"] != true {
             return Ok(None);
         }
-        if row["workspace"]["attempt"] == owner.attempt {
-            return Ok(Some(row["workspace"].clone()));
-        }
         if !self.owns_run(run, owner)? {
             return Err(Error::LostLease);
         }
-        // Only the first generation may take over a terminal run's workspace.
-        // Replacement leases and verification always use isolated copies.
+        if row["workspace"]["attempt"] == owner.attempt {
+            return Ok(Some(row["workspace"].clone()));
+        }
+        if !cleanup::valid_id(run) {
+            return Err(Error::Stale);
+        }
+        let _prepare = journal::lock(
+            &self
+                .database_path()?
+                .with_added_extension(format!("{run}.prepare.lock")),
+        )?;
+        let row = self.run(run)?;
+        if !self.owns_run(run, owner)? {
+            return Err(Error::LostLease);
+        }
+        if row["workspace"]["attempt"] == owner.attempt {
+            return Ok(Some(row["workspace"].clone()));
+        }
+        // The first lease can explicitly resume an unfinished predecessor.
+        // Later leases reuse the workspace recorded for this run.
         let resume = if let Some(attempt) = row["input"]["resumeWorkspace"].as_str()
             && row["generation"] == 1
             && row["phase"] == "develop"
@@ -485,7 +633,16 @@ impl Store {
         } else {
             None
         };
-        let workspace = json!(prepare(&row, self.database_path()?, owner, resume)?);
+        let mut pending = PendingCheckouts::default();
+        let mut reservation = None;
+        let workspace = json!(prepare(
+            &row,
+            self,
+            owner,
+            resume,
+            &mut pending,
+            &mut reservation
+        )?);
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -498,6 +655,7 @@ impl Store {
         }
         event(&tx, run, "workspace", &workspace)?;
         tx.commit()?;
+        pending.0.clear();
         Ok(Some(workspace))
     }
 
@@ -563,6 +721,7 @@ impl Store {
             return Err(Error::Occupied);
         }
         super::report::validate_submission(&row, report)?;
+        super::recovery::check_remaining(&self.0, &row, report)?;
         if let Some(fields) = report.as_object_mut() {
             fields.remove("git");
             fields.remove("integrationCheck");

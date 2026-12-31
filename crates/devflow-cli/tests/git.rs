@@ -24,6 +24,10 @@ fn git(path: &Path, args: &[&str]) -> String {
 }
 
 fn setup() -> (Cli, PathBuf) {
+    setup_graph(false)
+}
+
+fn setup_graph(fork: bool) -> (Cli, PathBuf) {
     let cli = Cli::new();
     let root = cli.0.path().canonicalize().unwrap();
     let repo = root.join("client repo");
@@ -44,11 +48,22 @@ fn setup() -> (Cli, PathBuf) {
     ]});
     let mut child = panel.clone();
     child["id"] = json!("test");
+    let mut nodes = vec![panel, child.clone()];
+    let mut edges = vec![["panel", "test"]];
+    if fork {
+        let mut sibling = child.clone();
+        sibling["id"] = json!("sibling");
+        sibling["targetRoles"] = json!({"ios":"开发"});
+        sibling["plans"].as_array_mut().unwrap().truncate(1);
+        child["id"] = json!("join");
+        nodes.extend([sibling, child]);
+        edges.extend([["panel", "sibling"], ["test", "join"], ["sibling", "join"]]);
+    }
     cli.db()
         .import(
             &json!({"project":"mobile","flows":[{
                 "id":"flow","name":"notes","type":0,"mode":0,"roles":["跳过","仅参考","开发"],
-                "nodes":[panel,child],"edges":[["panel","test"]]
+                "nodes":nodes,"edges":edges
             }]})
             .to_string(),
         )
@@ -220,8 +235,35 @@ fn resume_preserves_uncommitted_work_and_rejects_a_moved_git_base() {
             .is_err()
     );
     let fresh = db.retry_run("new", next, None, "").unwrap();
-    let (_, new_path) = acquire(&cli, fresh["run"].as_str().unwrap());
-    assert_ne!(path, new_path);
+    assert_eq!(
+        fs::read_to_string(path.join("unfinished.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(
+        db.run_events(next, 0)
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "workspace_retained" && e["detail"]["protection"] == "retained")
+    );
+    let id = fresh["run"].as_str().unwrap();
+    let blocked = db.claim(&format!("claim-{id}"), id, "Test").unwrap();
+    assert!(
+        blocked["workspaceError"]
+            .as_str()
+            .unwrap()
+            .contains("未归档")
+    );
+    assert_eq!(
+        fs::read_to_string(path.join("unfinished.txt")).unwrap(),
+        "keep me"
+    );
+    fs::rename(
+        path.join("unfinished.txt"),
+        cli.0.path().join("unfinished.txt"),
+    )
+    .unwrap();
+    let (_, new_path) = acquire(&cli, id);
+    assert_eq!(path, new_path);
     assert!(!new_path.join("unfinished.txt").exists());
 }
 
@@ -450,6 +492,120 @@ fn approve(cli: &Cli, run: &str) -> Value {
     cli.run(&accept(run, &revision, &format!("approve-{run}")))
 }
 
+fn wait_for_cleanup(cli: &Cli, run: &str, work: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let db = cli.db();
+    loop {
+        let events = db.run_events(run, 0).unwrap();
+        if events.iter().any(|e| e["kind"] == "workspace_removed") {
+            assert!(!work.exists());
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let retained: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] == "workspace_retained")
+                .collect();
+            panic!("worktree still present, {retained:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn complete_node(cli: &Cli, node: &str, platform: &str) -> (String, PathBuf) {
+    let revision = cli.db().revision().unwrap().to_string();
+    let task = cli.run(&[
+        "run",
+        "start",
+        "--draft",
+        "--workflow",
+        "flow",
+        "--node",
+        node,
+        "--platform",
+        platform,
+        "--plan",
+        "a",
+        "--revision",
+        &revision,
+        "--request-id",
+        &format!("start-{node}"),
+    ]);
+    let run = task["run"].as_str().unwrap();
+    let (lease, work) = acquire(cli, run);
+    fs::write(work.join(format!("{node}.kt")), node).unwrap();
+    submit(cli, &lease);
+    approve(cli, run);
+    (run.to_owned(), work)
+}
+
+#[test]
+fn accepted_worktrees_follow_all_direct_consumers_then_the_whole_graph() {
+    let (cli, repo) = setup_graph(true);
+    assert!(cli.db().read().unwrap().config.auto_clean_worktrees);
+    let (first, lease, a) = claim(&cli, "2");
+    fs::write(a.join("feature.kt"), "approved").unwrap();
+    submit(&cli, &lease);
+    approve(&cli, &first);
+    let (left, b) = complete_node(&cli, "test", "ohos");
+    let db = cli.db();
+    let path = db.database_path().unwrap();
+    assert_eq!(
+        devflow_core::clean_after_acceptance(path, "flow").unwrap()["items"],
+        json!([])
+    );
+    assert!(a.exists() && b.exists());
+    let (right, c) = complete_node(&cli, "sibling", "ios");
+    wait_for_cleanup(&cli, &first, &a);
+    assert!(b.exists() && c.exists());
+    let context = db.run_context(&first).unwrap();
+    assert_eq!(context["workspaceRemoved"], true);
+    assert!(context["workspace"].is_null());
+    assert_eq!(context["directories"], json!([]));
+    let history = db.run_events(&first, 0).unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|e| e["kind"] == "workspace_removed" && e["detail"]["reason"] == "downstream")
+    );
+    let (last, d) = complete_node(&cli, "join", "ohos");
+    wait_for_cleanup(&cli, &left, &b);
+    wait_for_cleanup(&cli, &right, &c);
+    wait_for_cleanup(&cli, &last, &d);
+    assert_eq!(
+        fs::read_to_string(repo.join("mobile/feature.kt")).unwrap(),
+        "approved"
+    );
+    let restore = ["git", "restore-workspace", "--run", &first];
+    let copy = cli.run(&restore);
+    assert_eq!(cli.run(&restore), copy);
+    let root = Path::new(copy["roots"][0].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(root.join("mobile/feature.kt")).unwrap(),
+        "approved"
+    );
+    assert!(!root.join("mobile/join.kt").exists());
+    assert_eq!(
+        devflow_core::clean_accepted_worktrees(path).unwrap()["items"],
+        json!([])
+    );
+    assert!(root.exists());
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute(
+        "UPDATE run_events SET created_at=unixepoch()-86400 WHERE kind='workspace_restored'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        devflow_core::clean_accepted_worktrees(path).unwrap()["items"][0]["removed"],
+        true
+    );
+    assert!(!root.exists());
+    cli.run(&rollback("a", &db.revision().unwrap().to_string(), "undo"));
+    assert!(!repo.join("mobile/feature.kt").exists());
+    assert!(repo.join("mobile/join.kt").is_file());
+}
+
 #[test]
 fn dynamic_split_freezes_parent_work_before_child_integration() {
     let (cli, repo) = setup();
@@ -467,7 +623,7 @@ fn dynamic_split_freezes_parent_work_before_child_integration() {
     fs::write(work.join("parent.kt"), "before").unwrap();
     let spec = devflow_core::SwarmEdit::Split(
         serde_json::from_value(json!({
-            "nodes":[{"key":"view","name":"布局","solution":"开发"}]
+            "worktreeMode":"shared","nodes":[{"key":"view","name":"布局","solution":"开发"}]
         }))
         .unwrap(),
     );
@@ -482,11 +638,21 @@ fn dynamic_split_freezes_parent_work_before_child_integration() {
         .unwrap();
     fs::write(work.join("parent.kt"), "late").unwrap();
     let child = split["runs"][0]["run"].as_str().unwrap();
+    assert_eq!(db.run(child).unwrap()["worktreeMode"], "shared");
     let (lease, child_work) = acquire(&cli, child);
     fs::write(child_work.join("child.kt"), "child").unwrap();
     submit(&cli, &lease);
     let receipt = approve(&cli, child);
     assert_eq!(receipt["next"]["run"], parent, "{receipt}");
+    let blocked = db.claim("parent-again", &parent, "Test").unwrap();
+    assert!(
+        blocked["workspaceError"]
+            .as_str()
+            .unwrap()
+            .contains("未归档")
+    );
+    assert_eq!(fs::read_to_string(work.join("parent.kt")).unwrap(), "late");
+    fs::write(work.join("parent.kt"), "before").unwrap();
     let integration = db.claim("parent-again", &parent, "Test").unwrap();
     let path = PathBuf::from(
         integration["workspace"]["bindings"][0]["directory"]
@@ -514,6 +680,265 @@ fn dynamic_split_freezes_parent_work_before_child_integration() {
         fs::read_to_string(repo.join("mobile/child.kt")).unwrap(),
         "child"
     );
+}
+
+#[test]
+fn shared_scenarios_serialize_through_review_and_report_only_each_tasks_delta() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), "DerivedData/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "ignore builds"]);
+    let child = swarm_child(
+        &cli,
+        json!([
+            {"key":"one","name":"场景一","solution":"覆盖列表"},
+            {"key":"two","name":"场景二","solution":"覆盖详情"},
+            {"key":"three","name":"场景三","solution":"覆盖切换"},
+            {"key":"four","name":"场景四","solution":"覆盖搜索"},
+            {"key":"five","name":"场景五","solution":"覆盖返回"}
+        ]),
+    );
+    let mut db = cli.db();
+    cli.run(&[
+        "workflow",
+        "update",
+        "--id",
+        &child,
+        "--worktree-mode",
+        "shared",
+        "--revision",
+        &db.revision().unwrap().to_string(),
+        "--request-id",
+        "set-shared",
+    ]);
+    let runs = begin(&cli, &child);
+    let (first, a) = acquire(&cli, &runs[0]);
+    assert_eq!(db.run(&runs[0]).unwrap()["input"]["worktreeMode"], "shared");
+    assert!(matches!(
+        db.claim("busy", &runs[1], "Test"),
+        Err(devflow_core::Error::Occupied)
+    ));
+    fs::write(a.join("one.kt"), "one").unwrap();
+    let build = a.join("DerivedData/Build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("warm"), "cache").unwrap();
+    submit(&cli, &first);
+    assert!(matches!(
+        db.claim("wait-review", &runs[1], "Test"),
+        Err(devflow_core::Error::Occupied)
+    ));
+    let accepted = approve(&cli, &runs[0]);
+    devflow_core::clean_after_acceptance(db.database_path().unwrap(), &child).unwrap();
+    assert!(build.join("warm").exists());
+    let (second, b) = acquire(&cli, &runs[1]);
+    assert_eq!(a, b);
+    assert_eq!(
+        second["workspace"]["repositories"][0]["base"],
+        accepted["git"][0]["new"]
+    );
+    assert_eq!(fs::read_to_string(b.join("one.kt")).unwrap(), "one");
+    assert!(b.join("DerivedData/Build/warm").exists());
+    let old = db.run(&runs[0]).unwrap();
+    assert_eq!(old["workspaceRemoved"], true);
+    assert!(db.run_context(&runs[0]).unwrap()["workspace"].is_null());
+    let original = Path::new(old["codeLinks"][0]["current"].as_str().unwrap());
+    fs::write(b.join("one.kt"), "second change").unwrap();
+    assert_eq!(fs::read_to_string(original).unwrap(), "one");
+    fs::write(b.join("one.kt"), "one").unwrap();
+    fs::write(b.join("two.kt"), "two").unwrap();
+    submit(&cli, &second);
+    let result = db.run(&runs[1]).unwrap();
+    assert_eq!(result["result"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(result["result"]["files"][0]["path"], "mobile/two.kt");
+    approve(&cli, &runs[1]);
+    let (third, c) = acquire(&cli, &runs[2]);
+    assert_eq!(a, c);
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        2
+    );
+    submit(&cli, &third);
+    approve(&cli, &runs[2]);
+    for run in &runs[3..5] {
+        let (lease, root) = acquire(&cli, run);
+        assert_eq!(root, a);
+        submit(&cli, &lease);
+        approve(&cli, run);
+    }
+    devflow_core::clean_after_acceptance(db.database_path().unwrap(), &child).unwrap();
+    assert!(!build.exists());
+    fs::remove_dir(c.join("DerivedData")).unwrap();
+    let (parent, lease, work) = claim(&cli, &db.revision().unwrap().to_string());
+    assert!(work.join("one.kt").is_file() && work.join("two.kt").is_file());
+    submit(&cli, &lease);
+    approve(&cli, &parent);
+    wait_for_cleanup(&cli, &runs[4], &c);
+    assert_eq!(
+        db.run(&runs[0]).unwrap()["codeLinks"][0]["source"],
+        json!(repo.join("mobile/one.kt"))
+    );
+}
+
+#[test]
+fn shared_policy_allows_an_isolated_sibling_and_reuses_a_legacy_snapshot() {
+    let (cli, repo) = setup();
+    let child = swarm_child(
+        &cli,
+        json!([
+            {"key":"first","name":"原场景","solution":"验证","worktreeMode":"isolated"},
+            {"key":"other","name":"独立实现","solution":"并行开发","worktreeMode":"isolated"},
+            {"key":"last","name":"共享场景","solution":"验证","worktreeMode":"shared"}
+        ]),
+    );
+    let runs = begin(&cli, &child);
+    let db = cli.db();
+    let (first, original) = acquire(&cli, &runs[0]);
+    submit(&cli, &first);
+    approve(&cli, &runs[0]);
+    let sql = rusqlite::Connection::open(db.database_path().unwrap()).unwrap();
+    sql.execute(
+        "UPDATE runs SET input=json_remove(input,'$.worktreeMode') WHERE id=?",
+        [&runs[0]],
+    )
+    .unwrap();
+    let (_, isolated) = acquire(&cli, &runs[1]);
+    fs::write(isolated.join("pending.kt"), "in progress").unwrap();
+    let (_, shared) = acquire(&cli, &runs[2]);
+    assert_eq!(db.run(&runs[1]).unwrap()["worktreeMode"], "isolated");
+    assert_eq!(db.run(&runs[2]).unwrap()["worktreeMode"], "shared");
+    assert_eq!(original, shared);
+    assert_ne!(isolated, shared);
+    assert!(!shared.join("pending.kt").exists());
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn five_leases_keep_one_child_tree_and_release_only_its_build_cache() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), ".tuist-cache/\nDerivedData/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "ignore generated output"]);
+    let child = swarm_child(
+        &cli,
+        json!([{"key":"one","name":"页面","solution":"实现页面"}]),
+    );
+    let run = &begin(&cli, &child)[0];
+    let mut db = cli.db();
+    let path = db.database_path().unwrap().to_owned();
+    let sweep = || devflow_core::clean_after_acceptance(&path, &child).unwrap();
+    let mut prior = vec![];
+    for index in 1..=5 {
+        let lease = db.claim(&format!("lease-{index}"), run, "Test").unwrap();
+        let work = PathBuf::from(
+            lease["workspace"]["bindings"][0]["directory"]
+                .as_str()
+                .unwrap(),
+        );
+        let owner = serde_json::from_value(lease).unwrap();
+        if index < 5 {
+            prior.push(work);
+            db.task(
+                &format!("pass-{index}"),
+                &owner,
+                devflow_core::Action::Handoff(json!({"summary":"已核对","next":"继续开发"})),
+            )
+            .unwrap();
+            continue;
+        }
+        assert!(prior.iter().all(|p| p == &work));
+        assert_eq!(
+            git(&repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            2
+        );
+        let cache = work.join(".tuist-cache/swifterpm");
+        for dir in ["artifacts", "archives", "sources", "repositories"] {
+            fs::create_dir_all(cache.join(dir)).unwrap();
+            fs::write(cache.join(dir).join("item"), "data").unwrap();
+        }
+        fs::write(work.join("new.swift"), "published").unwrap();
+        db.task(
+            "submit",
+            &owner,
+            devflow_core::Action::Submit(
+                json!({"status":"completed","summary":"完成","evidence":["通过"]}),
+            ),
+        )
+        .unwrap();
+        assert!(sweep()["items"].as_array().unwrap().is_empty());
+        assert!(prior.iter().all(|p| p.exists()));
+        approve(&cli, run);
+        sweep();
+        assert!(work.exists());
+        assert!(!cache.join("artifacts").exists() && !cache.join("archives").exists());
+        assert!(cache.join("sources/item").is_file() && cache.join("repositories/item").is_file());
+        let link = db.run(run).unwrap()["codeLinks"][0].clone();
+        assert_eq!(link["source"], json!(work.join("new.swift")));
+        let existing = db.restore_worktree(run).unwrap();
+        assert_eq!(existing["roots"][0], json!(work.parent().unwrap()));
+        assert_eq!(
+            git(&repo, &["worktree", "list", "--porcelain"])
+                .matches("worktree ")
+                .count(),
+            2
+        );
+        assert_eq!(
+            fs::read_to_string(link["current"].as_str().unwrap()).unwrap(),
+            "published"
+        );
+        assert!(!repo.join("mobile/new.swift").exists());
+        assert_eq!(sweep()["bytes"], 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_worktrees_share_matching_data_but_keep_frozen_content_and_independent_writes() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (cli, repo) = setup();
+    let media = repo.join("mobile/large.bin");
+    let edited = repo.join("mobile/edited.bin");
+    fs::write(&media, vec![1; 65536]).unwrap();
+    fs::write(&edited, vec![2; 65536]).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "large tracked assets"]);
+    let child = swarm_child(
+        &cli,
+        json!([
+            {"key":"left","name":"页面","solution":"布局"},
+            {"key":"right","name":"图标","solution":"图标"}
+        ]),
+    );
+    let runs = begin(&cli, &child);
+    fs::write(&edited, vec![3; 65536]).unwrap();
+    fs::set_permissions(&media, fs::Permissions::from_mode(0o755)).unwrap();
+    let (lease, left) = acquire(&cli, &runs[0]);
+    let (_, right) = acquire(&cli, &runs[1]);
+    let file = left.join("large.bin");
+    let other = right.join("large.bin");
+    assert_eq!(lease["workspace"]["repositories"][0]["clonedBytes"], 65536);
+    assert_eq!(fs::read(left.join("edited.bin")).unwrap(), vec![2; 65536]);
+    assert_eq!(file.metadata().unwrap().mode() & 0o111, 0);
+    assert_ne!(
+        file.metadata().unwrap().ino(),
+        media.metadata().unwrap().ino()
+    );
+    assert_ne!(
+        file.metadata().unwrap().ino(),
+        other.metadata().unwrap().ino()
+    );
+    assert!(git(&left, &["status", "--porcelain"]).is_empty());
+    fs::write(file, "private change").unwrap();
+    assert_eq!(fs::read(other).unwrap(), vec![1; 65536]);
+    assert_eq!(fs::read(media).unwrap(), vec![1; 65536]);
 }
 
 #[test]
@@ -562,6 +987,11 @@ fn swarm_siblings_and_join_reach_the_target_only_after_parent_acceptance() {
     let mailbox = ["agent", "inbox", "--workflow", "flow"];
     assert_eq!(cli.run(&mailbox)["messages"], json!([]));
     approve(&cli, join);
+    assert_eq!(
+        devflow_core::clean_accepted_worktrees(cli.db().database_path().unwrap()).unwrap()["items"],
+        json!([])
+    );
+    assert!(a.is_dir() && b.is_dir());
     let messages = cli.run(&mailbox)["messages"].take();
     assert_eq!(messages.as_array().unwrap().len(), 1);
     assert_eq!(messages[0]["kind"], "subflow_complete");
@@ -600,6 +1030,18 @@ fn swarm_siblings_and_join_reach_the_target_only_after_parent_acceptance() {
     assert!(!repo.join("mobile/one.kt").exists());
     approve(&cli, &parent);
     assert!(repo.join("mobile/one.kt").exists() && repo.join("mobile/two.kt").exists());
+    wait_for_cleanup(&cli, &runs[0], &a);
+    wait_for_cleanup(&cli, &runs[1], &b);
+    let link = cli.db().run(&runs[0]).unwrap()["codeLinks"][0].clone();
+    assert_eq!(link["source"], json!(repo.join("mobile/one.kt")));
+    assert_eq!(
+        fs::read_to_string(link["current"].as_str().unwrap()).unwrap(),
+        "left"
+    );
+    assert_eq!(
+        fs::read_to_string(link["snapshot"].as_str().unwrap()).unwrap(),
+        "left"
+    );
     cli.run(&rollback(
         "a",
         &cli.db().revision().unwrap().to_string(),
@@ -982,6 +1424,502 @@ fn delivery_uses_reviewed_message_and_configured_identity_without_publishing_the
 }
 
 #[test]
+fn cleanup_requires_review_and_rechecks_files_and_links_before_removing_a_checkout() {
+    let (cli, repo) = setup();
+    let (run, lease, mobile) = claim(&cli, "2");
+    let root = mobile.parent().unwrap();
+    let preview = || cli.run(&["git", "worktrees"])["items"][0].clone();
+    let apply = |token: &str| cli.run(&["git", "worktrees", "--apply", token]);
+    assert_eq!(preview()["reason"], "active");
+    submit(&cli, &lease);
+    assert_eq!(preview()["reason"], "active");
+    cli.run(&accept(&run, "2", "approve"));
+    let item = preview();
+    assert_eq!(item["action"], "checkout", "{item}");
+    let token = item["token"].as_str().unwrap();
+    assert!(root.is_dir());
+    git(&repo, &["worktree", "lock", root.to_str().unwrap()]);
+    assert_eq!(apply(token)["bytes"], 0);
+    git(&repo, &["worktree", "unlock", root.to_str().unwrap()]);
+    let linked = devflow_core::code::CodeLink::create(
+        &cli.0.path().join("CodeLinks"),
+        &mobile.join("old.kt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(apply(token)["items"][0]["reason"], "linked");
+    fs::remove_dir_all(linked.folder()).unwrap();
+    fs::write(mobile.join("notes.txt"), "local only").unwrap();
+    assert_eq!(apply(token)["bytes"], 0);
+    assert_eq!(
+        fs::read_to_string(mobile.join("notes.txt")).unwrap(),
+        "local only"
+    );
+    fs::remove_file(mobile.join("notes.txt")).unwrap();
+    let item = preview();
+    let token = item["token"].as_str().unwrap();
+    assert_eq!(apply(token)["items"][0]["removed"], true);
+    assert!(!root.exists());
+    assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains(root.to_str().unwrap()));
+    assert_eq!(apply(token)["bytes"], 0);
+    assert_eq!(cli.db().run(&run).unwrap()["status"], "accepted");
+    let result = cli.run(&rollback("a", "3", "back"));
+    assert_eq!(result["plan"], "a");
+}
+
+#[test]
+fn failed_worktree_cleanup_only_prunes_selected_ignored_cache_before_reservation() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), "DerivedData/\n.env\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "ignore build output"]);
+    let (run, lease, mobile) = claim(&cli, "2");
+    let build = mobile.join("DerivedData/Build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("output"), "replaceable").unwrap();
+    fs::write(mobile.join(".env"), "preserve").unwrap();
+    fs::write(mobile.join("unfinished.txt"), "in progress").unwrap();
+    let owner = serde_json::from_value(lease).unwrap();
+    cli.db().task("failed", &owner, devflow_core::Action::Submit(
+        json!({"status":"failed","summary":"磁盘空间不足","failureKind":"environment","next":"清理缓存"})
+    )).unwrap();
+    let preview = || cli.run(&["git", "worktrees"])["items"][0].clone();
+    let apply = |item: &Value| {
+        cli.run(&[
+            "git",
+            "worktrees",
+            "--apply",
+            item["token"].as_str().unwrap(),
+        ])
+    };
+    let first = preview();
+    assert_eq!(first["action"], "cache", "{first}");
+    assert_eq!(first["paths"], json!([build]));
+    assert!(build.exists());
+    fs::write(build.join("new-output"), "new").unwrap();
+    assert_eq!(apply(&first)["bytes"], 0);
+    assert!(build.join("new-output").exists());
+    fs::write(build.join(".git"), "gitdir: elsewhere").unwrap();
+    assert!(preview()["token"].is_null());
+    fs::remove_file(build.join(".git")).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = cli.0.path().join("private");
+        fs::rename(&build, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &build).unwrap();
+        assert!(preview()["token"].is_null());
+        assert!(outside.join("output").exists());
+        fs::remove_file(&build).unwrap();
+        fs::rename(&outside, &build).unwrap();
+    }
+    assert_eq!(apply(&preview())["items"][0]["removed"], true);
+    assert!(!build.exists());
+    assert!(mobile.join(".env").is_file());
+    assert!(mobile.join("unfinished.txt").is_file());
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("restored"), "in use").unwrap();
+    let selection = preview();
+    let next = cli
+        .db()
+        .retry_with_workspace("retry", &run, None, "", true)
+        .unwrap();
+    assert_eq!(apply(&selection)["bytes"], 0);
+    assert_eq!(preview()["reason"], "active");
+    let (_, reused) = acquire(&cli, next["run"].as_str().unwrap());
+    assert_eq!(mobile, reused);
+    assert!(build.join("restored").is_file());
+    assert_eq!(preview()["reason"], "shared");
+}
+
+#[test]
+fn accepted_worktree_expiry_honors_opt_out_and_validates_source_and_archive() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), ".env\nDerivedData/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "local and generated files"]);
+    let (run, lease, mobile) = claim(&cli, "2");
+    let source = mobile.join("old.kt");
+    fs::write(&source, "accepted").unwrap();
+    submit(&cli, &lease);
+    cli.run(&accept(&run, "2", "accept"));
+    let db = cli.db();
+    let path = db.database_path().unwrap();
+    let clean = || devflow_core::clean_accepted_worktrees(path).unwrap();
+    assert!(clean()["items"].as_array().unwrap().is_empty());
+    let config = cli.input(json!({"autoCleanWorktrees":false}));
+    cli.run(&[
+        "project",
+        "update",
+        "--id",
+        &db.read().unwrap().project.group_id,
+        "--input",
+        &config,
+        "--revision",
+        "3",
+        "--request-id",
+        "disable",
+    ]);
+    assert!(!cli.db().read().unwrap().config.auto_clean_worktrees);
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute(
+        "UPDATE run_events SET created_at=unixepoch()-86400 WHERE kind='accepted'",
+        [],
+    )
+    .unwrap();
+    assert!(clean()["items"].as_array().unwrap().is_empty());
+    sql.execute(
+        "UPDATE project_groups SET config=json_remove(config,'$.autoCleanWorktrees')",
+        [],
+    )
+    .unwrap();
+    assert!(!cli.db().read().unwrap().config.auto_clean_worktrees);
+    let config = cli.input(json!({"autoCleanWorktrees":true}));
+    cli.run(&[
+        "project",
+        "update",
+        "--id",
+        &db.read().unwrap().project.group_id,
+        "--input",
+        &config,
+        "--revision",
+        "4",
+        "--request-id",
+        "enable",
+    ]);
+    assert!(cli.db().read().unwrap().config.auto_clean_worktrees);
+    let patch = PathBuf::from(
+        db.run(&run).unwrap()["result"]["git"][0]["patch"]
+            .as_str()
+            .unwrap(),
+    );
+    let original = fs::read(&patch).unwrap();
+    fs::write(&patch, "broken").unwrap();
+    assert_eq!(clean()["items"][0]["reason"], "unavailable");
+    fs::write(&patch, original).unwrap();
+    fs::write(&source, "local edit").unwrap();
+    assert_eq!(clean()["items"][0]["reason"], "retained");
+    git(&mobile, &["add", "old.kt"]);
+    fs::write(&source, "accepted").unwrap();
+    assert_eq!(clean()["items"][0]["reason"], "retained");
+    git(&mobile, &["add", "old.kt"]);
+    fs::write(mobile.join("extra.txt"), "local file").unwrap();
+    assert_eq!(clean()["items"][0]["reason"], "retained");
+    fs::remove_file(mobile.join("extra.txt")).unwrap();
+    fs::write(mobile.join(".env"), "local configuration").unwrap();
+    assert_eq!(clean()["items"][0]["reason"], "retained");
+    fs::remove_file(mobile.join(".env")).unwrap();
+    let cache = mobile.join("DerivedData/Build");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("output"), "rebuildable").unwrap();
+    let report = clean();
+    assert_eq!(report["items"][0]["removed"], true, "{report}");
+    assert_eq!(report["items"][0]["action"], "checkout", "{report}");
+    assert!(!mobile.exists());
+}
+
+#[test]
+fn accepted_checkout_keeps_unrelated_commits_and_manual_links() {
+    let (cli, _) = setup();
+    let (run, lease, mobile) = claim(&cli, "2");
+    fs::write(mobile.join("old.kt"), "snapshot").unwrap();
+    submit(&cli, &lease);
+    approve(&cli, &run);
+    let db = cli.db();
+    let path = db.database_path().unwrap();
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute(
+        "UPDATE run_events SET created_at=unixepoch()-86400 WHERE kind='accepted'",
+        [],
+    )
+    .unwrap();
+    let link = devflow_core::code::CodeLink::create(
+        &cli.0.path().join("CodeLinks"),
+        &mobile.join("old.kt"),
+        None,
+    )
+    .unwrap();
+    let sweep = || devflow_core::clean_accepted_worktrees(path).unwrap();
+    assert_eq!(sweep()["items"][0]["reason"], "linked");
+    assert_eq!(
+        fs::read_to_string(link.resolve(false).unwrap()).unwrap(),
+        "snapshot"
+    );
+    fs::remove_dir_all(link.folder()).unwrap();
+    git(&mobile, &["add", "old.kt"]);
+    git(
+        &mobile,
+        &["commit", "-qm", "local commit with the same contents"],
+    );
+    assert_eq!(sweep()["items"][0]["reason"], "retained");
+    assert_eq!(
+        git(&mobile, &["log", "-1", "--format=%s"]),
+        "local commit with the same contents"
+    );
+}
+
+fn fail_checkout(cli: &Cli, lease: Value) {
+    let owner: devflow_core::Ownership = serde_json::from_value(lease).unwrap();
+    cli.db()
+        .task(
+            &format!("failed-{}", owner.attempt),
+            &owner,
+            devflow_core::Action::Submit(json!({"status":"failed","summary":"构建失败"})),
+        )
+        .unwrap();
+}
+
+#[test]
+fn fresh_retry_retires_only_after_commit_and_cleans_a_resumed_checkout_once() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), "DerivedData/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "ignore generated output"]);
+    let (run, lease, mobile) = claim(&cli, "2");
+    let root = mobile.parent().unwrap();
+    let cache = mobile.join("DerivedData/Build");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("test"), "cache").unwrap();
+    fail_checkout(&cli, lease);
+    let mut db = cli.db();
+    let resumed = db
+        .retry_with_workspace("resume", &run, None, "", true)
+        .unwrap();
+    let second = resumed["run"].as_str().unwrap();
+    let (lease, reused) = acquire(&cli, second);
+    assert_eq!(reused, mobile);
+    fail_checkout(&cli, lease);
+    assert!(db.retry_run("bad", second, Some(0), "").is_err());
+    assert!(cache.join("test").is_file());
+    let args = ["run", "retry", "--run", second, "--request-id", "fresh"];
+    let fresh = cli.run(&args);
+    assert_eq!(fresh["retireWorkspace"], true);
+    assert!(!root.exists());
+    assert!(!git(&repo, &["worktree", "list", "--porcelain"]).contains(root.to_str().unwrap()));
+    let (_, next) = acquire(&cli, fresh["run"].as_str().unwrap());
+    assert_ne!(next, mobile);
+    assert_eq!(cli.run(&args), fresh);
+    assert!(next.is_dir());
+    assert_eq!(db.run(second).unwrap()["canResumeWorkspace"], false);
+    assert_eq!(
+        db.run_events(second, 0)
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "workspace_removed" && e["detail"]["reason"] == "retry")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_worktree_expiry_uses_failure_time_and_honors_group_settings_and_links() {
+    let (cli, _) = setup();
+    let (run, lease, mobile) = claim(&cli, "2");
+    fail_checkout(&cli, lease);
+    let mut db = cli.db();
+    let path = db.database_path().unwrap().to_owned();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let sweep = || devflow_core::clean_failed_worktrees(&path).unwrap();
+    let age = |days: i64| {
+        sql.execute(
+            "UPDATE run_events SET created_at=unixepoch()-?1*86400 WHERE run=?2 AND kind='failed'",
+            rusqlite::params![days, run],
+        )
+        .unwrap();
+    };
+    let configure = |days: u16, rev: &str| {
+        let config = cli.input(json!({"failedWorktreeRetentionDays":days}));
+        cli.run(&[
+            "project",
+            "update",
+            "--id",
+            &cli.db().read().unwrap().project.group_id,
+            "--input",
+            &config,
+            "--revision",
+            rev,
+            "--request-id",
+            &format!("config-{days}"),
+        ]);
+    };
+    sql.execute(
+        "UPDATE runs SET created_at=unixepoch()-30*86400 WHERE id=?",
+        [&run],
+    )
+    .unwrap();
+    age(6);
+    assert!(sweep()["items"].as_array().unwrap().is_empty());
+    age(7);
+    let link = devflow_core::code::CodeLink::create(
+        &cli.0.path().join("CodeLinks"),
+        &mobile.join("old.kt"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(sweep()["items"][0]["reason"], "linked");
+    fs::remove_dir_all(link.folder()).unwrap();
+    configure(0, "2");
+    assert!(sweep()["items"].as_array().unwrap().is_empty());
+    configure(8, "3");
+    assert!(sweep()["items"].as_array().unwrap().is_empty());
+    age(8);
+    let prior = db.run(&run).unwrap();
+    let sequence = db.run_sequence(&run).unwrap();
+    assert_eq!(sweep()["items"][0]["removed"], true);
+    assert!(!mobile.exists());
+    let old = db.run(&run).unwrap();
+    assert_eq!(old["workspaceRemoved"], true);
+    assert_eq!(old["canResumeWorkspace"], false);
+    let context = db.run_context(&run).unwrap();
+    assert_eq!(context["workspaceRemoved"], true);
+    assert!(context["workspace"].is_null());
+    assert_eq!(context["directories"], json!([]));
+    assert_eq!(old["result"], prior["result"]);
+    assert_eq!(
+        db.run_updates(Some(sequence)).unwrap().unwrap()["runs"][0]["workspaceRemoved"],
+        true
+    );
+    assert!(
+        db.retry_with_workspace("resume", &run, None, "", true)
+            .is_err()
+    );
+    assert!(sweep()["items"].as_array().unwrap().is_empty());
+    sql.execute(
+        "DELETE FROM run_events WHERE kind='workspace_removed' AND run=?",
+        [&run],
+    )
+    .unwrap();
+    assert_eq!(db.run(&run).unwrap()["canResumeWorkspace"], false);
+    let fresh = db.retry_run("retry", &run, None, "").unwrap();
+    assert!(acquire(&cli, fresh["run"].as_str().unwrap()).1.is_dir());
+}
+
+#[test]
+fn failed_worktree_sweep_skips_reservations_and_retries_locked_worktrees() {
+    let (cli, repo) = setup();
+    let (run, lease, mobile) = claim(&cli, "2");
+    fail_checkout(&cli, lease);
+    let mut db = cli.db();
+    let path = db.database_path().unwrap().to_owned();
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let sweep = || devflow_core::clean_failed_worktrees(&path).unwrap();
+    sql.execute(
+        "UPDATE run_events SET created_at=unixepoch()-10*86400 WHERE kind='failed'",
+        [],
+    )
+    .unwrap();
+    let resumed = db
+        .retry_with_workspace("reuse", &run, None, "", true)
+        .unwrap();
+    assert_eq!(sweep()["items"][0]["reason"], "active");
+    let second = resumed["run"].as_str().unwrap();
+    let (lease, _) = acquire(&cli, second);
+    fail_checkout(&cli, lease);
+    assert!(sweep()["items"].as_array().unwrap().is_empty());
+    let root = mobile.parent().unwrap().to_str().unwrap();
+    git(&repo, &["worktree", "lock", root]);
+    db.retry_run("again", second, None, "").unwrap();
+    assert!(mobile.exists());
+    git(&repo, &["worktree", "unlock", root]);
+    assert_eq!(sweep()["items"][0]["removed"], true);
+    assert!(!mobile.exists());
+}
+
+#[test]
+fn expired_worktree_keeps_local_files_and_does_not_repeat_events() {
+    let (cli, repo) = setup();
+    fs::write(repo.join(".gitignore"), "DerivedData/\n.env\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "local files"]);
+    let (run, lease, mobile) = claim(&cli, "2");
+    let build = mobile.join("DerivedData/Build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("generated"), "temporary").unwrap();
+    fs::write(mobile.join(".env"), "keep").unwrap();
+    fs::write(mobile.join("old.kt"), "unfinished").unwrap();
+    fail_checkout(&cli, lease);
+    let db = cli.db();
+    let path = db.database_path().unwrap();
+    let sql = rusqlite::Connection::open(path).unwrap();
+    sql.execute(
+        "UPDATE run_events SET created_at=unixepoch()-8*86400 WHERE kind='failed'",
+        [],
+    )
+    .unwrap();
+    let sweep = || devflow_core::clean_failed_worktrees(path).unwrap();
+    assert_eq!(sweep()["items"][0]["action"], "cache");
+    assert!(!build.exists());
+    assert_eq!(
+        fs::read_to_string(mobile.join("old.kt")).unwrap(),
+        "unfinished"
+    );
+    assert_eq!(fs::read_to_string(mobile.join(".env")).unwrap(), "keep");
+    let cursor = db.run_sequence(&run).unwrap();
+    assert_eq!(sweep()["items"][0]["reason"], "retained");
+    assert_eq!(db.run_sequence(&run).unwrap(), cursor);
+    assert_eq!(db.run(&run).unwrap()["canResumeWorkspace"], true);
+}
+
+#[test]
+fn worktree_preflight_refuses_an_unavailable_space_reserve_before_checkout() {
+    let (cli, repo) = setup();
+    let config = cli.input(json!({"bindings":[
+        {"platform":"ohos","directory":repo.join("mobile"),"minFreeMb":u32::MAX},
+        {"platform":"ios","directory":repo.join("reference")}]}));
+    cli.run(&[
+        "project",
+        "update",
+        "--id",
+        &cli.db().read().unwrap().project.group_id,
+        "--input",
+        &config,
+        "--revision",
+        "2",
+        "--request-id",
+        "reserve",
+    ]);
+    let run = cli.run(&[
+        "run",
+        "start",
+        "--draft",
+        "--workflow",
+        "flow",
+        "--node",
+        "panel",
+        "--platform",
+        "ohos",
+        "--plan",
+        "b",
+        "--rerun",
+        "--revision",
+        "3",
+        "--request-id",
+        "start",
+    ]);
+    let receipt = cli.run(&[
+        "task",
+        "claim",
+        "--run",
+        run["run"].as_str().unwrap(),
+        "--agent",
+        "Test",
+        "--request-id",
+        "claim",
+    ]);
+    assert!(
+        receipt["workspaceError"]
+            .as_str()
+            .unwrap()
+            .contains("磁盘空间不足")
+    );
+    assert_eq!(
+        git(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn acceptance_without_changes_needs_no_identity_or_empty_commit() {
     let (cli, repo) = setup();
     let (run, lease, _) = claim(&cli, "2");
@@ -1237,6 +2175,15 @@ fn automatic_recheck_tracks_the_latest_target_and_replays_once() {
     assert!(db.recover_acceptance().unwrap().is_empty());
     cli.run(&["swarm", "resume", "--id", "flow"]);
     let last = take("last");
+    assert!(last["workspaceError"].is_null(), "{last}");
+    assert_eq!(
+        last["workspace"]["repositories"][0]["root"],
+        json!(checkout)
+    );
+    assert_eq!(
+        first["workspace"]["repositories"][0]["root"],
+        json!(checkout)
+    );
     assert_eq!(last["integrationCheck"]["round"], 2);
     let trial = &last["integrationCheck"]["repositories"][0];
     assert_eq!(trial["old"], next);
@@ -1333,7 +2280,7 @@ fn independent_checks_repair_the_frozen_commit_and_apply_once() {
         )
         .join(file)
     };
-    assert_ne!(source(&verify), root.join(file));
+    assert_eq!(source(&verify), root.join(file));
     assert_eq!(fs::read_to_string(source(&verify)).unwrap(), "B\n");
     let failed = json!({"summary":"发现问题","status":"completed","checks":[
         {"name":"回归","status":"failed","summary":"缺少底部间距"}]});
@@ -1341,11 +2288,22 @@ fn independent_checks_repair_the_frozen_commit_and_apply_once() {
     assert_eq!(repair["phase"], "repair");
     assert_eq!(submit(&verify, failed, "feedback", None), repair);
     fs::write(source(&verify), "late edit\n").unwrap();
+    let blocked = acquire("Test", "fix");
+    assert!(
+        blocked["workspaceError"]
+            .as_str()
+            .unwrap()
+            .contains("未归档")
+    );
+    assert_eq!(fs::read_to_string(source(&verify)).unwrap(), "late edit\n");
+    fs::write(source(&verify), "B\n").unwrap();
     let fix = acquire("Test", "fix");
+    assert_eq!(source(&fix), root.join(file));
     assert_eq!(fs::read_to_string(source(&fix)).unwrap(), "B\n");
     fs::write(source(&fix), "B fixed\n").unwrap();
     submit(&fix, developed, "fixed", None);
     let final_check = acquire("QA", "second");
+    assert_eq!(source(&final_check), root.join(file));
     let path = PathBuf::from(final_check["artifactDir"].as_str().unwrap()).join("测试.log");
     fs::write(&path, "PASS").unwrap();
     let passed = json!({"status":"completed","summary":"已复验","checks":[

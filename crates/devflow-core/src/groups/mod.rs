@@ -12,6 +12,12 @@ use std::{collections::HashSet, path::PathBuf};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
+pub(crate) const FAILED_WORKTREE_DAYS: u16 = 7;
+
+fn default_retention(days: &u16) -> bool {
+    *days == FAILED_WORKTREE_DAYS
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ProjectConfig {
@@ -27,6 +33,9 @@ pub struct ProjectConfig {
     pub platforms: Vec<Platform>,
     pub roles: Option<Vec<String>>,
     pub worktree_dir: String,
+    pub auto_clean_worktrees: bool,
+    #[serde(skip_serializing_if = "default_retention")]
+    pub failed_worktree_retention_days: u16,
     pub skills: Vec<String>,
     pub conventions: String,
     pub bindings: Vec<Binding>,
@@ -117,6 +126,8 @@ impl Default for ProjectConfig {
             platforms: crate::platform::legacy(),
             roles: None,
             worktree_dir: String::new(),
+            auto_clean_worktrees: true,
+            failed_worktree_retention_days: FAILED_WORKTREE_DAYS,
             skills: vec![],
             conventions: String::new(),
             bindings: vec![],
@@ -151,6 +162,9 @@ impl ProjectConfig {
         merged.as_object_mut().unwrap().extend(changes.clone());
         let mut updated: Self = serde_json::from_value(merged)?;
         crate::categories::normalize(&mut updated.workflow_categories)?;
+        if updated.failed_worktree_retention_days > 365 {
+            return Err(Error::invalid("失败工作区保留天数应为 0 到 365 的整数"));
+        }
         if updated.max_concurrency == 0 || updated.max_per_provider == 0 {
             return Err(Error::invalid("并发额度需要大于零"));
         }

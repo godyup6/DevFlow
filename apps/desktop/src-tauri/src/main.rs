@@ -245,6 +245,34 @@ async fn decide_assistance(
 }
 
 #[tauri::command]
+async fn decide_assistance_batch(
+    app: tauri::AppHandle,
+    db: tauri::State<'_, Database>,
+    group: String,
+    workflow: String,
+    request_ids: Vec<String>,
+    decision: devflow_core::AssistanceAction,
+) -> Result<usize, Failure> {
+    let cli = cli_path(&app)?;
+    runner_call(&db, move |store| {
+        store.select_group(&group)?;
+        let receipts = store.decide_assistance_batch(&workflow, &request_ids, decision)?;
+        // The batch is committed. Recovery retries unsent wakes independently.
+        let mut pending = 0;
+        for receipt in receipts {
+            if receipt["status"] == "created"
+                && let Some(id) = receipt["requestId"].as_str()
+                && devflow_runner::session::deliver(store, &cli, id).is_err()
+            {
+                pending += 1;
+            }
+        }
+        Ok(pending)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn session_requests(
     db: tauri::State<'_, Database>,
     ids: Vec<String>,
@@ -630,6 +658,7 @@ async fn update_task(
             return store.task(&request_id, &owner, action);
         }
         let receipt = store.task(&request_id, &owner, action)?;
+        devflow_runner::schedule_cleanup(store, &cli, &receipt);
         devflow_runner::refill(store, &cli, &run);
         if receipt["next"].is_object() {
             devflow_runner::dispatch_next(store, &cli, &mut receipt.clone());
@@ -754,6 +783,7 @@ async fn review_run(
         );
         devflow_runner::coordination::schedule(store, &cli, false)?;
         let mut result = receipt?;
+        devflow_runner::schedule_cleanup(store, &cli, &result);
         if !preview.unwrap_or(false) {
             let _ = devflow_runner::send_run_notice(store, &cli, &decision.run);
         }
@@ -761,6 +791,33 @@ async fn review_run(
         Ok(result)
     })
     .await
+}
+
+#[tauri::command]
+async fn restore_worktree(db: tauri::State<'_, Database>, run: String) -> Result<Value, Failure> {
+    runner_call(&db, move |store| {
+        let mut report = store.restore_worktree(&run)?;
+        if let Some(root) = report["roots"][0].as_str() {
+            let opened = devflow_host::open_file(std::path::Path::new(root), false).is_ok();
+            report["opened"] = Value::Bool(opened);
+        }
+        Ok(report)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn worktree_storage(
+    db: tauri::State<'_, Database>,
+    apply: Vec<String>,
+) -> Result<Value, Failure> {
+    let path = db.with(|store| Ok(store.database_path()?.to_owned()))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        devflow_core::worktree_storage(&path, None, &apply)
+    })
+    .await
+    .map_err(|e| devflow_core::Error::invalid(e.to_string()))?
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -958,6 +1015,7 @@ fn main() {
             send_message,
             session_requests,
             decide_assistance,
+            decide_assistance_batch,
             assistance_grants,
             revoke_assistance_grant,
             dismiss_session_preview,
@@ -992,6 +1050,8 @@ fn main() {
             review_run,
             rollback_plan,
             git_commit,
+            worktree_storage,
+            restore_worktree,
             export_file,
             code::code_link,
             take_activity_target,

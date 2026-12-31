@@ -101,6 +101,22 @@ enum Command {
 
 #[derive(Subcommand)]
 enum GitCommand {
+    /// 从已验收的 Git 快照重建独立工作区
+    RestoreWorkspace {
+        #[arg(long)]
+        run: String,
+    },
+    #[command(hide = true)]
+    CleanAccepted {
+        #[arg(long)]
+        workflow: String,
+    },
+    /// 预览所有项目组的工作区清理，支持用 --project 限定项目组
+    Worktrees {
+        /// 仅清理预览中选定的项目，传入对应 token，可重复指定
+        #[arg(long, value_delimiter = ',')]
+        apply: Vec<String>,
+    },
     /// 最近 20 次 Git 操作、预期提交及逐仓进度
     Status,
     /// 核对旧提交和新提交，继续上次中断的本地应用
@@ -308,7 +324,7 @@ enum RunCommand {
     },
     /// 通过或退回待验收结果，同 task review
     Review(Review),
-    /// 继承原任务的方案、平台和退回意见，重新发起失败、退回或取消的运行
+    /// 重新发起失败、退回或取消的运行。失败任务默认全新重试并回收旧工作区
     Retry {
         #[arg(long)]
         run: String,
@@ -452,7 +468,13 @@ enum TaskCommand {
     /// 总会话领取已批准的前台工作
     AssistClaim(permission::Ticket),
     /// 前台代执行时续期（最多四小时）
-    AssistHeartbeat(permission::Ticket),
+    AssistHeartbeat {
+        #[command(flatten)]
+        ticket: permission::Ticket,
+        /// 核对领取状态，仅在需要续期时更新心跳
+        #[arg(long)]
+        if_due: bool,
+    },
     /// 提交代执行结果与证据
     AssistSubmit {
         #[command(flatten)]
@@ -577,6 +599,12 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
         Some(path) => path,
         None => default_database()?,
     };
+    if let Command::Git(GitCommand::Worktrees { apply }) = &cli.command {
+        return devflow_core::worktree_storage(&path, cli.project.as_deref(), apply);
+    }
+    if let Command::Git(GitCommand::CleanAccepted { workflow }) = &cli.command {
+        return devflow_core::clean_after_acceptance(&path, workflow);
+    }
     let mut store = Store::open(&path)?;
     if let Some(id) = &cli.project {
         store.select_group(id)?;
@@ -586,6 +614,7 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
         && !matches!(
             &cli.command,
             Command::Permission(_)
+                | Command::Task(TaskCommand::AssistHeartbeat { .. } | TaskCommand::AssistClaim(_))
                 | Command::Agent(agent::AgentCommand::Recover)
                 | Command::Swarm(swarm::SwarmCommand::Wake { .. })
         );
@@ -603,11 +632,28 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
             | Command::Git(GitCommand::Resume { .. })
             | Command::Workflow(WorkflowCommand::Run { .. } | WorkflowCommand::Resume { .. })
     );
+    let assistance_receipt = matches!(
+        &cli.command,
+        Command::Permission(_)
+            | Command::Session(
+                mailbox::SessionCommand::Claim(_) | mailbox::SessionCommand::Get { .. }
+            )
+            | Command::Task(
+                TaskCommand::Assist(_)
+                    | TaskCommand::AssistHeartbeat { .. }
+                    | TaskCommand::AssistClaim(_)
+                    | TaskCommand::AssistSubmit { .. }
+            )
+    );
     let mut result = match cli.command {
         Command::Permission(action) => action.execute(&mut store)?,
         Command::Session(action) => action.execute(&mut store, english)?,
         Command::Swarm(action) => action.execute(&mut store, cli.project.is_some())?,
         Command::Git(GitCommand::Status) => store.git_status()?,
+        Command::Git(GitCommand::Worktrees { .. } | GitCommand::CleanAccepted { .. }) => {
+            unreachable!()
+        }
+        Command::Git(GitCommand::RestoreWorkspace { run }) => store.restore_worktree(&run)?,
         Command::Git(GitCommand::Resume { request_id }) => store.resume_git(&request_id)?,
         Command::Agent(action) => action.execute(&mut store, &path)?,
         Command::Node(action) => action.execute(&mut store)?,
@@ -724,8 +770,13 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
         },
         Command::Task(action) => match action {
             TaskCommand::Assist(request) => request.execute(&mut store)?,
-            TaskCommand::AssistHeartbeat(ticket) => {
-                ticket.decide(&mut store, devflow_core::AssistanceAction::Heartbeat)?
+            TaskCommand::AssistHeartbeat { ticket, if_due } => {
+                let action = if if_due {
+                    devflow_core::AssistanceAction::CheckHeartbeat
+                } else {
+                    devflow_core::AssistanceAction::Heartbeat
+                };
+                ticket.decide(&mut store, action)?
             }
             TaskCommand::AssistClaim(ticket) => {
                 ticket.decide(&mut store, devflow_core::AssistanceAction::Claim)?
@@ -923,11 +974,21 @@ fn execute(cli: Cli, english: bool) -> Result<Value> {
             plan,
         } => json!(store.plan_history(&workflow, &node, &plan)?),
     };
+    if assistance_receipt {
+        if let Some(items) = result.as_array_mut() {
+            for item in items {
+                store.explain_assistance(item)?;
+            }
+        } else {
+            store.explain_assistance(&mut result)?;
+        }
+    }
     if releases_lease && let Some(run) = result["run"].as_str() {
         devflow_runner::refill(&mut store, &std::env::current_exe()?, run);
     }
     if schedule {
         let cli = std::env::current_exe()?;
+        devflow_runner::schedule_cleanup(&store, &cli, &result);
         if result["dryRun"] != true
             && let Some(run) = result["run"].as_str()
         {

@@ -9,6 +9,8 @@ use crate::{Error, Graph, Node, ParentPlan, Plan, PlanRef, Platform, Project, Re
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(rename = "worktreeMode", skip_serializing_if = "Option::is_none")]
+    pub worktree_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assistance: Option<crate::AssistancePolicy>,
     pub name: Option<String>,
@@ -69,6 +71,8 @@ enum TaskNetwork {
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeFields {
+    #[serde(rename = "worktreeMode", skip_serializing_if = "Option::is_none")]
+    worktree_mode: Option<String>,
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     goal: Option<String>,
@@ -132,6 +136,9 @@ fn agent_name(value: &str) -> Result<String> {
 
 impl Config {
     pub(super) fn apply(self, graph: &mut Graph, defaults: &crate::ProjectConfig) -> Result<()> {
+        if let Some(mode) = self.worktree_mode {
+            graph.extra.insert("worktreeMode".into(), json!(mode));
+        }
         if let Some(policy) = self.assistance {
             graph.extra.insert("assistance".into(), json!(policy));
         }
@@ -307,6 +314,13 @@ impl NodeFields {
             node.target_directories
                 .retain(|id, _| roles.contains_key(id));
             node.target_roles = (!roles.is_empty()).then_some(roles);
+        }
+        if let Some(mode) = self.worktree_mode {
+            if mode == "inherit" {
+                node.extra.remove("worktreeMode");
+            } else {
+                node.extra.insert("worktreeMode".into(), json!(mode));
+            }
         }
         if let Some(network) = self.task_network {
             if matches!(network, TaskNetwork::Inherit) {

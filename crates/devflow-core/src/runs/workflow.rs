@@ -81,6 +81,7 @@ pub(super) fn status_for(
     let pause = pause_reason(tx, id)?;
     let draft = Inputs::draft(tx, graph, &state.project)?;
     let active = active_runs(tx, id)?;
+    let now: i64 = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
     let mut slots = HashMap::new();
     for row in &active {
         let target = Target::deserialize(row)?;
@@ -123,9 +124,13 @@ pub(super) fn status_for(
             }
             let mut item = json!({
                 "node":node.id,"name":node.name,"platform":platform,"plan":node.live[index],
+                "worktreeMode":node.extra.get("worktreeMode").or_else(|| graph.extra.get("worktreeMode")).and_then(Value::as_str).unwrap_or("isolated"),
                 "state":node.states[index],"acceptedRun":node.extra.get("acceptedRuns").map(|a| &a[platform.name()])
             });
             let status = if let Some(run) = slots.get(&(node.id.clone(), index)) {
+                if let Some(mode) = run.get("worktreeMode") {
+                    item["worktreeMode"] = mode.clone();
+                }
                 for field in [
                     "run",
                     "agent",
@@ -145,6 +150,17 @@ pub(super) fn status_for(
                     "acceptance",
                 ] {
                     item[field] = run[field].clone();
+                }
+                if let Some(until) = run["leaseUntil"].as_i64() {
+                    item["leaseRemainingSeconds"] = json!((until - now).max(0));
+                }
+                if let Some(deadline) = run["assistance"]["deadline"].as_i64() {
+                    let ticket = &run["assistance"];
+                    item["assistance"] = json!({
+                        "requestId":ticket["requestId"],"status":ticket["status"],
+                        "remainingSeconds":(deadline - now).max(0),
+                        "operation":ticket["permission"]["operation"]
+                    });
                 }
                 if let Some(route) = run.get("execution") {
                     item["execution"] = json!({"mode":route["mode"],"agent":route["agent"],"reason":route["reason"],
@@ -226,6 +242,7 @@ pub(super) fn status_for(
     let report = json!({"workflow":id,"name":graph.name,"projectId":state.project.group_id,
         "planning":graph.planning(&state.config),
         "enhancement":graph.enhancement,"limits":super::swarm::limits(graph,&state.config),
+        "worktreeMode":graph.extra.get("worktreeMode").and_then(Value::as_str).unwrap_or("isolated"),
         "sourcePolicy":graph.source_policy.unwrap_or(state.config.source_policy),
         "revision":state.revision,"published":graph.published,"mode":graph.mode,"roles":graph.roles,
         "archived":graph.archived_at.is_some(),"paused":pause.is_some(),"pauseReason":pause,
@@ -614,14 +631,33 @@ impl Store {
         if reuse {
             request["reuseWorkspace"] = json!(true);
         }
-        self.write_run(request_id, request, |tx| {
+        // Keep cleanup and reservation mutually exclusive through the SQLite commit.
+        let _guard = if reuse {
+            Some(super::git::cleanup_lock(self.database_path()?)?)
+        } else {
+            None
+        };
+        let mut retire = false;
+        let next = self.write_run(request_id, request, |tx| {
             if let Some(expected) = revision {
                 check_revision(tx, expected)?;
             }
             with_run_project(tx, run, |row| {
-                retry(tx, run, row, instruction, reuse, main_session)
+                let result = retry(tx, run, row, instruction, reuse, main_session)?;
+                retire = result["retireWorkspace"] == true;
+                Ok(result)
             })
-        })
+        })?;
+        // Never delete a workspace before the retry commits. A cached request
+        // skips this closure. The desktop sweeper can finish interrupted work.
+        if retire
+            && let Err(error) = self
+                .database_path()
+                .and_then(|path| super::git::retire_failed_worktrees(path, run))
+        {
+            eprintln!("旧工作区回收失败 {error}");
+        }
+        Ok(next)
     }
 }
 
@@ -797,6 +833,8 @@ fn retry(
         let id = next["run"].as_str().ok_or(Error::Stale)?;
         super::git::reserve_previous(tx, &row, id)?;
         next["reusedWorkspace"] = json!(true);
+    } else if row["status"] == "failed" && row["input"]["gitManaged"] == true {
+        next["retireWorkspace"] = json!(true);
     }
     next["retryOf"] = json!(run);
     event(tx, run, "retried", &next)?;

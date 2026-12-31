@@ -150,11 +150,12 @@ pub struct Acknowledge {
 
 impl Acknowledge {
     pub fn execute(self, store: &mut Store) -> Result<Value> {
-        store.acknowledge(
+        store.acknowledge_as(
             &self.request_id,
             &self.address.into(),
             &self.message,
             self.reply.as_deref(),
+            devflow_runner::session::identity().ok().as_ref(),
         )
     }
 }

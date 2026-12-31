@@ -4,7 +4,7 @@ const groupIcons=['Box','Layers','Workflow','Code2','Database','Heart','LayoutGr
 const defaultProjectConfig={
   maxConcurrency:4,maxPerProvider:2,sourcePolicy:'smart',
   icon:'Box',description:'',defaultAgent:'Codex',checks:['编译检查','单元测试'],
-  platforms:legacyPlatforms,roles:null,skills:[],conventions:'',worktreeDir:'',bindings:[]
+  platforms:legacyPlatforms,roles:null,skills:[],conventions:'',worktreeDir:'',bindings:[],autoCleanWorktrees:true
 }
 let projectConfig=copy(defaultProjectConfig)
 
@@ -186,6 +186,7 @@ async function showProjectGroups(archived=false,trigger){
       ${appearances.map(mode=>`<label><input type="radio" name="appearance" value="${mode}" ${mode===appAppearance?'checked':''}>${tr(mode)}</label>`).join('')}
       </div></div>
     </div>
+    ${button('worktreeStorage',icon('Database',15)+tr('工作区空间'),'group-toggle')}
     <label class="between language-row small muted">${tr('语言')}${appLocale==='zh-CN'?' / Language':''}
       <select id="language" name="language">
         <option value="system">${tr('跟随系统')}</option>
@@ -247,6 +248,99 @@ async function showProjectGroups(archived=false,trigger){
     hideProjectGroups(true)
     toast(error.message||String(error))
   }
+}
+
+const worktreeReasons=localizedLabels({
+  shared:'多个运行共用',active:'仍在使用或待验收',linked:'关键代码仍在引用',
+  retained:'保留源码和本地文件',unavailable:'Git 或目录校验失败'
+})
+let worktreeJob=null
+
+function worktreeSize(bytes){
+  const units=['B','KiB','MiB','GiB','TiB']
+  const scale=bytes?Math.min(units.length-1,Math.floor(Math.log2(bytes)/10)):0
+  return (bytes/1024**scale).toLocaleString(appLocale,{maximumFractionDigits:2})+' '+units[scale]
+}
+
+async function showWorktreeStorage(tokens=[]){
+  const title=tr('工作区空间')
+  if(!worktreeJob){
+    const running={applying:tokens.length>0}
+    running.result=services.worktreeStorage(tokens).finally(()=>{worktreeJob=null})
+    worktreeJob=running
+  }
+  const job=worktreeJob
+  const progress=job.applying?tr('正在重新核对并清理所选工作区…'):tr('正在核对所有项目组的 Git 工作树。大型仓库可能需要几分钟。')
+  dialog(title,`<div class="empty" role="status">${progress}</div>`)
+  const panel=modal.querySelector('form')
+  let report
+  try{
+    report=await job.result
+  }catch(error){
+    if(panel.isConnected&&modal.open)fail(error.message||String(error))
+    else toast(error.message||String(error))
+    return
+  }
+  if(!panel.isConnected||!modal.open){
+    if(panel.isConnected&&job.applying)toast(tr('已清理 {0} 项',report.items.filter(item=>item.removed).length))
+    return
+  }
+  if(job.applying){
+    const removed=report.items.filter(item=>item.removed).length
+    const skipped=report.items.filter(item=>!item.removed)
+    const errors=skipped.filter(item=>item.error).map(item=>
+      `<p class="note">${escapeHTML(item.name)} · ${escapeHTML(item.error)}</p>`).join('')
+    dialog(title,`<div class="col">
+      <h3>${tr('已清理 {0} 项',removed)} · ${worktreeSize(report.bytes)}</h3>
+      ${skipped.length||report.unmatched?`<p class="note">${tr('部分工作区已变化或无法清理，请重新扫描。')}</p>`:''}
+      ${errors}${button('worktreeStorage',tr('重新扫描'),'btn')}</div>`)
+    return
+  }
+  const available=report.items.filter(item=>item.token).sort((a,b)=>b.bytes-a.bytes)
+  const kept=report.items.filter(item=>!item.token)
+  function row(item,index){
+    const label=item.action==='cache'?tr('仅构建缓存'):item.archived?tr('已核对验收快照'):tr('干净工作树')
+    const paths=(item.paths||[]).map(path=>path===item.root?'':escapeHTML(path.slice(item.root.length+1))).filter(Boolean)
+    const caption=[item.project,runNames[item.status],tr('第 {0} 次领取',item.generation),item.token?label:worktreeReasons[item.reason]].join(' · ')
+    return `<div class="row worktree-row">
+      ${item.token?`<input type="checkbox" name="workspace" value="${index}" aria-label="${escapeHTML(item.name)}">`:''}
+      <details class="grow"><summary>
+        <span class="between"><b class="ell">${escapeHTML(item.name||item.run)}</b>${item.token?`<b>${worktreeSize(item.bytes)}</b>`:''}</span>
+        <small class="muted">${escapeHTML(caption)}</small></summary>
+        <div class="worktree-paths small muted">${escapeHTML(item.root)}
+        ${paths.length?'<br>'+paths.join('<br>'):''}${item.error?'<br>'+escapeHTML(item.error):''}</div>
+      </details></div>`
+  }
+  dialog(title,`<section class="worktree-summary">
+      <div class="between"><b>${tr('所有项目组 · 预计可回收')}</b><strong class="accent">${worktreeSize(report.bytes)}</strong></div>
+      <p class="note">${tr('仅列出有运行记录的工作区。展开可核对具体路径，清理后构建缓存需重新生成。')}</p>
+    </section>
+    ${available.length?`<div><div class="between"><label class="check"><input type="checkbox" id="approvedWorktrees">${tr('选择已验收项')}</label>
+      <small class="muted" id="selectedStorage" aria-live="polite"></small></div>${available.map(row).join('')}</div>`:`<p class="note">${tr('当前没有可清理的工作区。')}</p>`}
+    ${kept.length?`<details><summary>${tr('受保护或已跳过 · {0} 项',kept.length)}</summary>${kept.map(row).join('')}</details>`:''}`,
+    available.length?tr('清理所选项'):'',form=>{
+      const chosen=form.getAll('workspace').map(i=>available[i].token)
+      if(chosen.length)showWorktreeStorage(chosen)
+    },true)
+  if(!available.length)return
+  const approved=$('approvedWorktrees')
+  const boxes=[...modal.querySelectorAll('[name=workspace]')]
+  const accepted=boxes.filter(box=>available[box.value].status==='accepted')
+  approved.disabled=!accepted.length
+  function updateSelection(){
+    const selected=boxes.filter(box=>box.checked)
+    const size=selected.reduce((sum,box)=>sum+available[box.value].bytes,0)
+    approved.checked=accepted.length>0&&accepted.every(box=>box.checked)
+    approved.indeterminate=!approved.checked&&accepted.some(box=>box.checked)
+    $('selectedStorage').textContent=tr('已选 {0} 项',selected.length)+' · '+worktreeSize(size)
+    modal.querySelector('[type=submit]').disabled=!selected.length
+  }
+  approved.onchange=()=>{
+    for(const box of accepted)box.checked=approved.checked
+    updateSelection()
+  }
+  for(const box of boxes)box.onchange=updateSelection
+  updateSelection()
 }
 
 function restoreProjectGroup(group,groups){
@@ -325,6 +419,11 @@ async function editProjectGroup(id){
         <div id="groupRoles"></div>
       </div>
       ${field(tr('Git Worktree 目录'),groupInput('worktreeDir',config.worktreeDir,tr('默认使用 DevFlow 数据目录下的 Worktrees')))}
+      ${field(tr('失败工作区保留天数'),`<input type="number" name="failedWorktreeRetentionDays" min="0" max="365" step="1" required value="${config.failedWorktreeRetentionDays??7}">`)}
+      <p class="note">${tr('从最后一次失败起算，填 0 关闭定时回收。全新重试入队后立即回收旧工作区。')}</p>
+      <label class="check"><input type="checkbox" name="autoCleanWorktrees" ${config.autoCleanWorktrees!==false?'checked':''}>
+        ${tr('自动清理已验收的工作区')}</label>
+      <p class="note">${tr('验收后清理旧副本和子任务构建缓存。下游全部通过、工作流完成或父任务集成后回收对应工作树。保留本地改动，验收满 24 小时定期复查。')}</p>
     </section>
     <section class="group-section stack" hidden>
       ${field(tr('默认 Agent'),groupInput('defaultAgent',config.defaultAgent,tr('例如，Codex')))}
@@ -417,7 +516,7 @@ async function editProjectGroup(id){
           ${field(tr('交给 Agent 的准备说明'),groupText('preparation',binding.preparation||'',tr('例如，按锁文件恢复依赖，生成预览产物')))}
           <div class="two">
             ${field(tr('必需工具'),groupInput('requiredTools',(binding.requiredTools||[]).join(', '),tr('可执行文件名，逗号分隔')))}
-            ${field(tr('最低可用空间（MiB）'),groupInput('minFreeMb',binding.minFreeMb??'',tr('默认 1')))}
+            ${field(tr('最低可用空间（MiB）'),groupInput('minFreeMb',binding.minFreeMb??'',tr('Git 隔离默认 2048，其他默认 1')))}
           </div>
           ${field(tr('依赖路径'),groupText('dependencyPaths',(binding.dependencyPaths||[]).join('\n'),tr('相对工程目录，每行一个。缺少时交由 Agent 恢复')))}
           <div class="two">
@@ -558,6 +657,10 @@ async function editProjectGroup(id){
       return fail(tr('最低可用空间请填写正整数'))
     }
     if(bindings.some(b=>!b.directory)){tab(1);return fail(tr('请填写工程目录或移除空白绑定'))}
+    if(!fields.failedWorktreeRetentionDays.validity.valid){
+      tab(1)
+      return fail(tr('失败工作区保留天数应为 0 到 365 的整数'))
+    }
     const checks=projectLines(values.get('checks')).map(name=>checkNames.get(name)??name)
     const defaultAgent=values.get('defaultAgent').trim()
     if(!checks.length||!defaultAgent){tab(2);return fail(tr('请填写默认 Agent 和验收规则'))}
@@ -575,7 +678,8 @@ async function editProjectGroup(id){
       sourcePolicy:values.get('sourcePolicy'),
       maxConcurrency:+values.get('maxConcurrency'),maxPerProvider:+values.get('maxPerProvider'),
       checks,platforms:ids,roles,skills:projectLines(values.get('skills')),conventions:values.get('conventions').trim(),
-      worktreeDir:values.get('worktreeDir').trim(),bindings}
+      failedWorktreeRetentionDays:Number(values.get('failedWorktreeRetentionDays')),
+      worktreeDir:values.get('worktreeDir').trim(),autoCleanWorktrees:values.has('autoCleanWorktrees'),bindings}
     changeProject(group?{action:'update',id,name,config}:{action:'create',name,config,activate:true})
   }
   form.noValidate=true

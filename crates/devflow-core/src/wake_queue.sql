@@ -24,6 +24,11 @@ WHERE m.acknowledged_at IS NULL AND m.sequence>coalesce(s.cursor,0)
   AND r.status NOT IN ('cancelled','stale')
   AND (m.recipient='main' OR m.recipient_run IS NOT NULL)
   AND CASE m.body->>'$.kind'
+    WHEN 'recovery' THEN r.status='claimed' AND r.lease_until>unixepoch()
+        AND r.generation=m.body->>'$.generation' AND r.progress->>'$.recovery.stage'='coordinating'
+        AND r.progress->>'$.recovery.deadline'>unixepoch()
+        AND r.progress->>'$.recovery.requestId'=m.id
+        AND NOT EXISTS(SELECT 1 FROM invalid_proxy_leases l WHERE l.run=r.id)
     WHEN 'decision' THEN r.status IN ('claimed','queued','review')
     WHEN 'conflict' THEN r.status IN ('claimed','queued','review')
     WHEN 'blocked' THEN r.block_reason IS NOT NULL AND r.status='queued'

@@ -225,11 +225,40 @@ impl Store {
         id: &str,
         reply: Option<&str>,
     ) -> Result<Value> {
+        self.acknowledge_as(request_id, address, id, reply, None)
+    }
+
+    pub fn acknowledge_as(
+        &mut self,
+        request_id: &str,
+        address: &Mailbox,
+        id: &str,
+        reply: Option<&str>,
+        actor: Option<&crate::SessionIdentity>,
+    ) -> Result<Value> {
         if let Some(note) = reply {
             check_note(note)?;
         }
         let request = json!({"mailbox":address,"message":id,"reply":reply});
-        self.write_run(request_id, request, |tx| address.confirm(tx, id, reply))
+        self.write_run(request_id, request, |tx| {
+            let recovery: Option<String> = tx
+                .query_row(
+                    "SELECT json_set(body,'$.id',id,'$.run',run) FROM agent_messages
+                 WHERE id=? AND workflow=? AND recipient='main' AND body->>'$.kind'='recovery'",
+                    params![id, address.workflow],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = recovery {
+                super::wake::require_host(tx, &address.workflow, actor)?;
+                let resumed =
+                    crate::runs::recovery::resolve(tx, &serde_json::from_str(&raw)?, reply)?;
+                let mut receipt = address.confirm(tx, id, None)?;
+                receipt["resumed"] = json!(resumed);
+                return Ok(receipt);
+            }
+            address.confirm(tx, id, reply)
+        })
     }
 }
 

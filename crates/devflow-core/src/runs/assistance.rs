@@ -11,6 +11,7 @@ use std::{path::Path, sync::LazyLock};
 use uuid::Uuid;
 
 mod grants;
+mod guidance;
 mod recovery;
 
 // Only mask cache roots recorded by this supervisor for the current lease.
@@ -124,6 +125,10 @@ pub struct AssistancePolicy {
     auto_resume: bool,
     remember: bool,
     allow_network: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    allow_device_tests: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    background_network: Vec<NetworkScope>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     foreground_network: Vec<NetworkScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +143,8 @@ impl Default for AssistancePolicy {
             auto_resume: true,
             remember: false,
             allow_network: false,
+            allow_device_tests: false,
+            background_network: Vec::new(),
             foreground_network: Vec::new(),
             verification_session: None,
         }
@@ -146,6 +153,13 @@ impl Default for AssistancePolicy {
 
 impl AssistancePolicy {
     pub(crate) fn validate(&self) -> Result<()> {
+        if self
+            .background_network
+            .iter()
+            .any(|scope| !matches!(scope, NetworkScope::Local | NetworkScope::Dependencies))
+        {
+            return Err(Error::invalid("附加后台联网用途仅支持本机通信和依赖下载"));
+        }
         if self.foreground_network.contains(&NetworkScope::Upload) {
             return Err(Error::invalid("上传发布需要逐次由用户确认"));
         }
@@ -159,7 +173,7 @@ impl AssistancePolicy {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AssistanceRequest {
     operation: String,
@@ -176,7 +190,7 @@ pub struct AssistanceRequest {
     expected_artifacts: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssistanceAction {
     Approve { note: String },
@@ -189,6 +203,7 @@ pub enum AssistanceAction {
     Extend { permission: AssistanceRequest },
     Claim,
     Heartbeat,
+    CheckHeartbeat,
     Submit { report: Value },
     Resume,
     Takeover,
@@ -480,7 +495,13 @@ fn close(
         run,
         "assistance_result",
         &json!({"requestId":id,"status":status,"summary":result["summary"],"result":result}),
-    )
+    )?;
+    if status == "completed" && result["mode"] == "foreground" {
+        tx.execute("UPDATE runs SET progress=json_remove(progress,'$.recovery') WHERE id=?
+            AND progress->>'$.recovery.source'='foreground' AND progress->>'$.recovery.requestId'=?",
+            params![run,id])?;
+    }
+    Ok(())
 }
 
 fn open_ticket(
@@ -517,18 +538,14 @@ fn open_ticket(
     payload["deadline"] = json!(deadline);
     payload["artifactDir"] = row["artifactDir"].clone();
     payload["permission"] = json!(permission);
-    payload["canNetwork"] = json!(
-        row["execution"]["mode"] == "cli"
-            && row["execution"]["provider"] == "codex"
-            && row["input"]["gitManaged"] == true
-            && row["execution"]["taskNetworkAccess"] == false
-            && row["input"]["context"]["node"]["taskNetwork"] != "deny"
-            && permission.capabilities.iter().any(|s| s == "network")
-            && matches!(
-                permission.network_scope,
-                None | Some(NetworkScope::External)
-            )
-    );
+    if policy.auto_resume
+        && super::recovery::enabled(row)
+        && permission.network_scope != Some(NetworkScope::Upload)
+    {
+        let budget = super::recovery::context(tx, row)?;
+        payload["recovery"] = json!({"remaining":budget["remaining"],"limit":budget["limit"],
+            "foregroundRemaining":budget["foregroundRemaining"],"pendingScenarios":budget["pendingScenarios"]});
+    }
     if let Some(parent) = previous {
         payload["previousRequestId"] = parent["requestId"].clone();
         payload["followupDepth"] =
@@ -544,6 +561,7 @@ fn open_ticket(
     let network = permission.capabilities.iter().any(|c| c == "network");
     payload["canTakeover"] = json!(can_take_over(row, policy.scope) && !network);
     payload["networkDenied"] = json!(row["input"]["context"]["node"]["taskNetwork"] == "deny");
+    guidance::background_options(tx, row, &mut payload, &permission, &policy)?;
     payload["canRemember"] = json!(grants::eligible(&payload));
     let mut status = "created";
     if policy.reviewer == Reviewer::User || payload["requiresVerifier"] == true {
@@ -649,6 +667,15 @@ impl Store {
         if pending(&tx, run)? || row["workflowPaused"] == true {
             return Err(Error::Occupied);
         }
+        if super::recovery::enabled(&row) && tx.prepare_cached(
+            "SELECT 1 FROM session_requests WHERE run=? AND kind='permission' AND status='failed'
+             AND payload->>'$.owner.attempt'=? AND result->>'$.resumeDevelopment'=1
+             AND payload->>'$.permission.command'=? AND payload->>'$.permission.workingDirectory'=?
+             AND payload->>'$.permission.checkpoint'=?"
+        )?.exists(params![run,owner.attempt,serde_json::to_string(&permission.command)?,
+            permission.working_directory,permission.checkpoint])? {
+            return Err(Error::AssistanceInput("该操作已失败，请先诊断并提供有变化的命令或检查点".into()));
+        }
         if row["execution"]["mode"] == "cli" {
             let supervisor = tx.prepare_cached(
                 "SELECT 1 FROM runner_workers WHERE attempt=? AND supervisor_pid=? AND acquired=1"
@@ -719,7 +746,7 @@ impl Store {
     pub fn validate_assistance_resume(&self, id: &str) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         let item = requests::record(&tx, id)?;
-        if item["kind"] != "permission" || item["status"] != "completed" {
+        if item["kind"] != "permission" || !resumable(&item) {
             return Err(Error::Stale);
         }
         let row = validate_lease(&tx, &item)?;
@@ -743,7 +770,8 @@ impl Store {
 
     pub fn prior_assistance(&self, run: &str, owner: &Ownership) -> Result<Vec<Value>> {
         let mut query=self.0.prepare("SELECT json_object('requestId',id,'permission',payload->'$.permission','result',json(result))
-            FROM session_requests WHERE run=? AND kind='permission' AND status='completed'
+            FROM session_requests WHERE run=? AND kind='permission' AND (status='completed' OR
+                (status='failed' AND result->>'$.resumeDevelopment'=1))
             AND payload->>'$.owner.attempt'=? AND payload->>'$.awaitingSupervisor'=0 ORDER BY rowid")?;
         query
             .query_map(params![run, owner.attempt], |r| r.get::<_, String>(0))?
@@ -757,7 +785,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let item = requests::record(&tx, id)?;
         if item["kind"] != "permission"
-            || item["status"] != "completed"
+            || !resumable(&item)
             || item["payload"]["owner"] != json!(owner)
         {
             return Err(Error::Stale);
@@ -776,7 +804,9 @@ impl Store {
             &tx,
             row["run"].as_str().ok_or(Error::Stale)?,
             "assistance_resumed",
-            &json!({"requestId":id,"summary":"已核对检查点，恢复原任务"}),
+            &json!({"requestId":id,"summary":if item["status"]=="failed" {
+                "协助失败证据已交回原开发任务"
+            } else { "已核对检查点，恢复原任务" }}),
         )?;
         tx.commit()?;
         Ok(())
@@ -788,9 +818,15 @@ impl Store {
             AND (payload->>'$.deadline'<=unixepoch() OR NOT EXISTS (
             SELECT 1 FROM runs WHERE runs.id=session_requests.run AND runs.status='claimed' AND
             runs.attempt=session_requests.payload->>'$.owner.attempt' AND runs.lease_until>unixepoch()
+            AND runs.generation=session_requests.payload->>'$.owner.generation'
             AND NOT EXISTS(SELECT 1 FROM invalid_proxy_leases WHERE run=runs.id)))",[])?;
         Ok(())
     }
+}
+
+fn resumable(item: &Value) -> bool {
+    item["status"] == "completed"
+        || (item["status"] == "failed" && item["result"]["resumeDevelopment"] == true)
 }
 
 fn can_take_over(row: &Value, scope: Scope) -> bool {
@@ -860,77 +896,81 @@ fn take_over(tx: &Transaction, item: &Value, row: &Value, answer: &Value) -> Res
 }
 
 impl Store {
-    // Read before displaying the native prompt. Never hold a database lock
-    // while waiting for the user. The write checks the snapshot again.
-    pub fn confirmation_preview(&self, id: &str, actor: &SessionIdentity) -> Result<Value> {
-        let tx = self.0.unchecked_transaction()?;
-        let item = requests::record(&tx, id)?;
-        actor.verify(&item)?;
-        check_pending(&tx, &item)?;
-        if item["status"] != "user"
-            || item["payload"]["decision"]["action"] != "escalate"
-            || item["payload"]["decision"]["source"] != "main"
-            || item["receivedAt"].is_null()
-        {
-            return Err(Error::invalid("仅原总会话可确认已转交用户的申请"));
-        }
-        Ok(item)
-    }
-
-    pub fn confirm_assistance(
-        &mut self,
-        snapshot: &Value,
-        actor: &SessionIdentity,
-        action: AssistanceAction,
-    ) -> Result<Value> {
-        let id = snapshot["requestId"].as_str().ok_or(Error::Stale)?;
-        self.decide_with_confirmation(id, Some(actor), action, Some(snapshot))
-    }
-
     pub fn decide_assistance(
         &mut self,
         id: &str,
         actor: Option<&SessionIdentity>,
         action: AssistanceAction,
     ) -> Result<Value> {
-        self.decide_with_confirmation(id, actor, action, None)
-    }
-
-    fn decide_with_confirmation(
-        &mut self,
-        id: &str,
-        actor: Option<&SessionIdentity>,
-        action: AssistanceAction,
-        confirmed: Option<&Value>,
-    ) -> Result<Value> {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let item = requests::record(&tx, id)?;
+        let receipt = Self::apply_assistance(&tx, id, actor, action)?;
+        tx.commit()?;
+        if receipt["mode"] == "takeover" && receipt["replayed"] != true {
+            return self.workspace_receipt(receipt);
+        }
+        Ok(receipt)
+    }
+
+    // Only the desktop can submit a set of explicit user decisions. Validate
+    // every ticket inside one write transaction before any wake is attempted.
+    pub fn decide_assistance_batch(
+        &mut self,
+        workflow: &str,
+        ids: &[String],
+        action: AssistanceAction,
+    ) -> Result<Vec<Value>> {
+        use AssistanceAction::*;
+        if ids.len() < 2
+            || !matches!(
+                action,
+                Approve { .. } | Network { .. } | Background { .. } | Reject { .. } | Resume
+            )
+        {
+            return Err(Error::Stale);
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let expected = if matches!(action, Resume) {
+            "paused"
+        } else {
+            "user"
+        };
+        let mut receipts = Vec::with_capacity(ids.len());
+        for id in ids {
+            let item = requests::record(&tx, id)?;
+            let payload = &item["payload"];
+            if item["workflow"] != workflow
+                || item["status"] != expected
+                || payload["permission"]["networkScope"] == "upload"
+                || payload["requiresVerifier"] == true
+                || payload["canTakeover"] == true
+                || payload["phase"] == "verify"
+            {
+                return Err(Error::Stale);
+            }
+            receipts.push(Self::apply_assistance(&tx, id, None, action.clone())?);
+        }
+        tx.commit()?;
+        Ok(receipts)
+    }
+
+    fn apply_assistance(
+        tx: &Transaction,
+        id: &str,
+        actor: Option<&SessionIdentity>,
+        action: AssistanceAction,
+    ) -> Result<Value> {
+        let item = requests::record(tx, id)?;
         if item["kind"] != "permission" {
             return Err(Error::Stale);
         }
         let status = item["status"].as_str().ok_or(Error::Stale)?;
-        let user = actor.is_none() || confirmed.is_some();
+        let user = actor.is_none();
         if let Some(actor) = actor {
             actor.verify(&item)?;
-        }
-        if let Some(snapshot) = confirmed
-            && (snapshot != &item
-                || status != "user"
-                || item["payload"]["decision"]["action"] != "escalate"
-                || item["payload"]["decision"]["source"] != "main"
-                || item["receivedAt"].is_null()
-                || !matches!(
-                    action,
-                    AssistanceAction::Approve { .. }
-                        | AssistanceAction::ApproveWorkflow { .. }
-                        | AssistanceAction::Network { .. }
-                        | AssistanceAction::Reject { .. }
-                        | AssistanceAction::Background { .. }
-                ))
-        {
-            return Err(Error::Stale);
         }
         let mut answer = json!(action);
         answer["source"] = json!(if user {
@@ -940,9 +980,6 @@ impl Store {
         } else {
             "main"
         });
-        if confirmed.is_some() {
-            answer["confirmedVia"] = json!("native_dialog");
-        }
         if item["endedAt"].is_number() {
             let previous: Option<String> = tx.query_row(
                 "SELECT answer FROM session_requests WHERE id=?",
@@ -970,7 +1007,7 @@ impl Store {
             }
             return Err(Error::Stale);
         }
-        let row = check_pending(&tx, &item)?;
+        let row = check_pending(tx, &item)?;
         let mut payload = item["payload"].clone();
         let policy: AssistancePolicy = serde_json::from_value(payload["policy"].clone())?;
         // Recheck on claim too, including approvals remembered by an older runner.
@@ -1049,15 +1086,14 @@ impl Store {
         let mut takeover = None;
         match action {
             AssistanceAction::Extend { permission } if !user && status == "assisting" => {
-                let next = recovery::follow_up(&tx, &item, &row, &answer, permission)?;
-                tx.commit()?;
+                let next = recovery::follow_up(tx, &item, &row, &answer, permission)?;
                 return Ok(next);
             }
             AssistanceAction::Reject { note }
                 if ready || status == "approved" || !user && status == "received" =>
             {
                 close(
-                    &tx,
+                    tx,
                     &item,
                     "rejected",
                     &answer,
@@ -1066,29 +1102,25 @@ impl Store {
             }
             AssistanceAction::Escalate { note } if !user && ready => {
                 payload["decision"] = answer;
-                change(&tx, &item, "user", &payload, &note)?;
+                change(tx, &item, "user", &payload, &note)?;
             }
             AssistanceAction::Background { note } if ready && !approved => {
-                close(
-                    &tx,
-                    &item,
-                    "completed",
-                    &answer,
-                    &json!({"summary":note,"mode":"background"}),
-                )?;
+                let mut result = json!({"summary":note,"mode":"background","decision":answer});
+                if payload["canRetryCache"] == true {
+                    result["buildCache"] = json!(true);
+                }
+                close(tx, &item, "completed", &answer, &result)?;
             }
             AssistanceAction::Network { note }
-                if (user || policy.allow_network)
-                    && ready
-                    && !approved
-                    && payload["canNetwork"] == true =>
+                if ready && !approved && guidance::network_allowed(&payload, &policy, user) =>
             {
                 close(
-                    &tx,
+                    tx,
                     &item,
                     "completed",
                     &answer,
-                    &json!({"summary":note,"mode":"network"}),
+                    &json!({"summary":note,"mode":"network","decision":answer,
+                        "networkScope":payload["permission"]["networkScope"],"access":"full_process"}),
                 )?;
             }
             AssistanceAction::Approve { ref note }
@@ -1096,18 +1128,8 @@ impl Store {
             | AssistanceAction::ApproveVerification { ref note, .. }
                 if ready && !approved && policy.scope != Scope::Background =>
             {
-                if !user
-                    && payload["permission"]["capabilities"]
-                        .as_array()
-                        .is_some_and(|caps| caps.contains(&json!("network")))
-                {
-                    let purpose: Option<NetworkScope> =
-                        serde_json::from_value(payload["permission"]["networkScope"].clone())?;
-                    if !purpose.is_some_and(|scope| {
-                        scope != NetworkScope::Upload && policy.foreground_network.contains(&scope)
-                    }) {
-                        return Err(Error::invalid("此联网用途需用户确认，请转交用户审批"));
-                    }
+                if !user && !guidance::foreground_allowed(&payload, &policy) {
+                    return Err(Error::invalid("此联网用途需用户确认，请转交用户审批"));
                 }
                 if remember_workflow {
                     payload["workflowGrant"] = grants::key(&row, &item)?;
@@ -1131,16 +1153,23 @@ impl Store {
                 payload["decision"] = answer;
                 let delegated = verifier.is_some();
                 if let Some(session) = verifier {
-                    route_verification(&tx, &item, &row, &mut payload, session)?;
+                    route_verification(tx, &item, &row, &mut payload, session)?;
                 }
-                if (user && confirmed.is_none()) || delegated {
-                    change(&tx, &item, "created", &payload, note)?;
+                if user || delegated {
+                    change(tx, &item, "created", &payload, note)?;
                 } else {
-                    change(&tx, &item, "approved", &payload, note)?;
+                    change(tx, &item, "approved", &payload, note)?;
                 }
             }
-            AssistanceAction::Heartbeat if !user && status == "assisting" => {
+            AssistanceAction::Heartbeat | AssistanceAction::CheckHeartbeat
+                if !user && status == "assisting" =>
+            {
                 let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+                if matches!(action, AssistanceAction::CheckHeartbeat)
+                    && guidance::heartbeat_in(&item, now)? > 0
+                {
+                    return Ok(item);
+                }
                 let deadline = (now + 1800).min(
                     payload
                         .get("rootCreatedAt")
@@ -1158,7 +1187,7 @@ impl Store {
                 payload["deadline"] = json!(deadline);
                 payload["lastHeartbeat"] = json!(now);
                 change(
-                    &tx,
+                    tx,
                     &item,
                     status,
                     &payload,
@@ -1175,9 +1204,9 @@ impl Store {
                 }
                 let permission: AssistanceRequest =
                     serde_json::from_value(payload["permission"].clone())?;
-                resolve(&tx, &row, permission)?;
+                resolve(tx, &row, permission)?;
                 if payload["decision"]["grantId"].is_string()
-                    && grants::matching(&tx, &row, &item)?.as_ref() != Some(&payload["decision"])
+                    && grants::matching(tx, &row, &item)?.as_ref() != Some(&payload["decision"])
                 {
                     return Err(Error::Stale);
                 }
@@ -1185,7 +1214,7 @@ impl Store {
                     if !can_take_over(&row, policy.scope) || payload["canTakeover"] != true {
                         return Err(Error::invalid("仅开启整项接管的独立 CLI 开发任务允许接管"));
                     }
-                    takeover = Some(take_over(&tx, &item, &row, &answer)?);
+                    takeover = Some(take_over(tx, &item, &row, &answer)?);
                 } else {
                     if policy.scope == Scope::Background {
                         return Err(Error::Stale);
@@ -1194,10 +1223,11 @@ impl Store {
                         let mut main: AgentSession =
                             serde_json::from_value(payload["session"].clone())?;
                         main.summary = Some("参与前台协助，须由其他会话独立验收".into());
-                        main.record(&tx, item["runId"].as_str().ok_or(Error::Stale)?)?;
+                        main.record(tx, item["runId"].as_str().ok_or(Error::Stale)?)?;
                     }
                     payload["executor"] = json!({"provider":item["provider"],"threadId":item["threadId"],"hostScope":item["hostScope"]});
                     let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+                    payload["claimedAt"] = json!(now);
                     payload["deadline"] = json!(
                         (now + 1800).min(
                             payload
@@ -1209,7 +1239,7 @@ impl Store {
                         )
                     );
                     change(
-                        &tx,
+                        tx,
                         &item,
                         "assisting",
                         &payload,
@@ -1223,8 +1253,9 @@ impl Store {
             }
             AssistanceAction::Submit { report } if !user && status == "assisting" => {
                 report::validate_fields(&report)?;
+                super::recovery::validate_scenarios(&report)?;
                 let encoded = report.to_string();
-                validate_sensitive_fields(&report, &cache_roots(&tx, &row)?)?;
+                validate_sensitive_fields(&report, &cache_roots(tx, &row)?)?;
                 if !matches!(report["status"].as_str(), Some("completed" | "failed"))
                     || encoded.len() > 65536
                     || report["evidence"].as_array().is_none_or(Vec::is_empty)
@@ -1262,20 +1293,79 @@ impl Store {
                     return Err(Error::invalid("执行目录或联网情况与审批范围冲突"));
                 }
                 if let Some(permission) = recovery::infer(&item, &report) {
-                    let next = recovery::follow_up(&tx, &item, &row, &answer, permission)?;
-                    tx.commit()?;
+                    let next = recovery::follow_up(tx, &item, &row, &answer, permission)?;
                     return Ok(next);
                 }
-                let result = json!({"mode":"foreground","summary":report["summary"],"report":report,
+                let mut result = json!({"mode":"foreground","summary":report["summary"],"report":report,
                     "scope":policy.scope,"phase":payload["phase"],"executor":payload["executor"],
                     "decision":payload["decision"],"permission":payload["permission"]});
+                if policy.auto_resume
+                    && payload["permission"]["networkScope"] != "upload"
+                    && super::recovery::eligible(&row, &report)
+                {
+                    if let Some(strategy) = report["recovery"]["strategy"].as_str() {
+                        if payload["foregroundRetries"]
+                            .as_array()
+                            .is_some_and(|items| items.iter().any(|a| a["report"] == report))
+                        {
+                            let mut receipt = item;
+                            receipt["replayed"] = json!(true);
+                            return Ok(receipt);
+                        }
+                        if !matches!(policy.scope, Scope::Stage | Scope::Task)
+                            || payload["workflowGrant"].is_object()
+                            || payload["decision"]["grantId"].is_string()
+                        {
+                            return Err(Error::invalid(
+                                "前台重试须有本阶段授权，请交回开发 Agent 或追加申请",
+                            ));
+                        }
+                        let retry = super::recovery::start(
+                            tx,
+                            &row,
+                            &report,
+                            "foreground",
+                            strategy,
+                            Some(id),
+                        )?
+                        .ok_or_else(|| {
+                            Error::invalid("恢复策略重复、无效或已达上限，请交回失败证据")
+                        })?;
+                        payload["recovery"]["foregroundRemaining"] = json!(
+                            retry["limit"].as_u64().unwrap() - retry["round"].as_u64().unwrap()
+                        );
+                        let attempts = payload
+                            .as_object_mut()
+                            .unwrap()
+                            .entry("foregroundRetries")
+                            .or_insert_with(|| json!([]));
+                        attempts.as_array_mut().ok_or(Error::Stale)?.push(retry);
+                        change(
+                            tx,
+                            &item,
+                            "assisting",
+                            &payload,
+                            "总 Agent 正在调整策略并补测",
+                        )?;
+                        return requests::record(tx, id);
+                    }
+                    let strategy = report["summary"].as_str().ok_or(Error::Stale)?;
+                    if super::recovery::start(tx, &row, &report, "diagnosis", strategy, Some(id))?
+                        .is_some()
+                    {
+                        result["resumeDevelopment"] = json!(true);
+                    }
+                }
+                if payload["foregroundRetries"].is_array() {
+                    result["foregroundRetries"] = payload["foregroundRetries"].clone();
+                }
                 if !policy.auto_resume && report["status"] == "completed" {
                     tx.execute(
                         "UPDATE session_requests SET result=?,answer=? WHERE id=?",
                         params![result.to_string(), answer.to_string(), id],
                     )?;
                     change(
-                        &tx,
+                        tx,
                         &item,
                         "paused",
                         &payload,
@@ -1283,7 +1373,7 @@ impl Store {
                     )?;
                 } else {
                     close(
-                        &tx,
+                        tx,
                         &item,
                         if report["status"] == "completed" {
                             "completed"
@@ -1296,7 +1386,7 @@ impl Store {
                 }
             }
             AssistanceAction::Resume if user && status == "paused" => {
-                close(&tx, &item, "completed", &answer, &item["result"])?;
+                close(tx, &item, "completed", &answer, &item["result"])?;
             }
             _ => {
                 return Err(Error::invalid(
@@ -1304,10 +1394,9 @@ impl Store {
                 ));
             }
         }
-        tx.commit()?;
         if let Some(lease) = takeover {
-            return self.workspace_receipt(lease);
+            return Ok(lease);
         }
-        self.assistance_detail(id)
+        requests::record(tx, id)
     }
 }

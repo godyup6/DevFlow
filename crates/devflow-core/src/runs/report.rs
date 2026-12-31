@@ -226,6 +226,7 @@ pub(super) fn validate_handoff(report: &Value) -> Result<()> {
 
 pub(super) fn validate_submission(row: &Value, report: &Value) -> Result<()> {
     validate_fields(report)?;
+    super::recovery::validate_scenarios(report)?;
     if row["phase"] == "verify" && report["files"].as_array().is_some_and(|f| !f.is_empty()) {
         return Err(Error::invalid(
             "独立验收的 files 应为空数组，源码修改应交回开发 Agent",

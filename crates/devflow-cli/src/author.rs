@@ -36,10 +36,13 @@ impl Write {
 
 #[derive(Args)]
 pub struct Options {
+    /// Git 工作树策略，isolated 按任务独立，shared 同一工作流同平台同仓串行共享
+    #[arg(long, value_parser = ["isolated", "shared"])]
+    worktree_mode: Option<String>,
     /// 根工作流允许的子工作流深度，默认 3
     #[arg(long)]
     max_subflow_depth: Option<u8>,
-    /// 权限协助策略 JSON，字段 reviewer、scope、autoResume、remember、allowNetwork、foregroundNetwork
+    /// 权限协助策略 JSON，字段 reviewer、scope、autoResume、remember、allowNetwork、allowDeviceTests、backgroundNetwork、foregroundNetwork
     #[arg(long, value_parser = parse_assistance)]
     assistance: Option<devflow_core::AssistancePolicy>,
     /// 增强模式，独立于手动、半自动和自动
@@ -81,6 +84,7 @@ impl Options {
     fn config(self, name: Option<String>) -> Config {
         Config {
             name,
+            worktree_mode: self.worktree_mode,
             assistance: self.assistance,
             max_subflow_depth: self.max_subflow_depth,
             source_policy: self.source_policy,

@@ -414,6 +414,7 @@ fn execute_row(
 pub fn dispatch_resumed(store: &mut Store, cli: &Path, receipt: &mut Value) {
     if let Some(resumed) = receipt.get_mut("resumed").and_then(Value::as_array_mut) {
         for item in resumed {
+            schedule_cleanup(store, cli, item);
             if item["pending"] == true || item["status"] == "queued" {
                 item["status"] = json!("queued");
                 dispatch_pending(store, cli, item);
@@ -421,6 +422,33 @@ pub fn dispatch_resumed(store: &mut Store, cli: &Path, receipt: &mut Value) {
                 dispatch_next(store, cli, item);
             }
         }
+    }
+}
+
+// A review can be committed by the desktop, a short-lived CLI command or a
+// detached worker. Run the sweep outside the reviewer and its Git locks.
+pub fn schedule_cleanup(store: &Store, cli: &Path, receipt: &Value) {
+    if receipt["status"] != "accepted" || receipt["dryRun"] == true {
+        return;
+    }
+    let (Some(workflow), Ok(path)) = (receipt["workflow"].as_str(), store.database_path()) else {
+        return;
+    };
+    let child = devflow_host::background_command(cli)
+        .arg("--db")
+        .arg(path)
+        .args(["git", "clean-accepted", "--workflow", workflow])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(error) => eprintln!("工作区回收调度失败 {error}"),
     }
 }
 
@@ -527,7 +555,9 @@ pub fn dispatch_pending(store: &mut Store, cli: &Path, created: &mut Value) {
             created["execution"] = row["execution"].clone();
             created["waitingFor"] = json!("capacity");
         }
-        Err(Error::Occupied) if row["instanceId"].is_string() => {
+        Err(Error::Occupied)
+            if row["instanceId"].is_string() || row["worktreeMode"] == "shared" =>
+        {
             created["execution"] = row["execution"].clone();
             created["waitingFor"] = json!("workspace");
         }
@@ -589,6 +619,9 @@ pub fn refill(store: &mut Store, cli: &Path, run: &str) {
 pub fn recover(store: &mut Store, cli: &Path, min_age: u64) -> Result<Vec<Value>> {
     store.expire_assistance()?;
     let mut recovered = store.recover_acceptance()?;
+    for receipt in &recovered {
+        schedule_cleanup(store, cli, receipt);
+    }
     for (run, owner) in store.recover_workers()? {
         recovered.push(match spawn(store, cli, &run, &owner) {
             Ok(pid) => json!({"run":run,"pid":pid,"resumedAssistance":true}),
@@ -644,10 +677,11 @@ pub fn work(store: &mut Store, run: &str, owner: &Ownership) -> Result<Value> {
     let mut result = match wait_for_supervisor(store, run, owner) {
         Err(Error::Occupied) => return Err(Error::Occupied),
         Err(error) if store.owns_run(run, owner)? => {
-            if store
-                .assistance_wait(run, owner)?
-                .is_some_and(|item| item["endedAt"].is_null() || item["status"] == "completed")
-            {
+            if store.assistance_wait(run, owner)?.is_some_and(|item| {
+                item["endedAt"].is_null()
+                    || item["status"] == "completed"
+                    || item["result"]["resumeDevelopment"] == true
+            }) {
                 return Err(error);
             }
             failure(store, owner, &error.to_string())
@@ -666,6 +700,7 @@ pub fn work(store: &mut Store, run: &str, owner: &Ownership) -> Result<Value> {
     }
     refill(store, &cli, run);
     if let Ok(receipt) = &mut result {
+        schedule_cleanup(store, &cli, receipt);
         if let Some(children) = receipt.get_mut("runs").and_then(Value::as_array_mut) {
             for child in children {
                 dispatch_pending(store, &cli, child);

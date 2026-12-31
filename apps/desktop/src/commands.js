@@ -44,7 +44,8 @@ function showCommands(){
     ['settings','Settings2',tr('工作流设置')],
     ['newCategory','Plus',tr('添加组别')],
     ['project','Box',tr('切换或新建项目组')],
-    ['editGroup','Layers',tr('项目组配置与开发平台')]
+    ['editGroup','Layers',tr('项目组配置与开发平台')],
+    ['worktreeStorage','Database',tr('工作区空间')]
   ]
   if(currentNode())actions.push(['duplicate','Copy',tr('复制所选节点'),shortcut('D')])
   if(multi.size)actions.push(['group','Group',tr('编组'),shortcut('G')],['ungroup','Ungroup',tr('取消编组'),shortcut('G',true)])

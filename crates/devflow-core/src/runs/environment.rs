@@ -10,6 +10,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) const WORKTREE_RESERVE_MB: u32 = 2048;
+
 fn probe(dir: &Path) -> std::io::Result<()> {
     let path = dir.join(format!(".devflow-check-{}", Uuid::new_v4()));
     let mut file = fs::File::create_new(&path)?;
@@ -75,7 +77,12 @@ fn inspect(row: &Value, original: &Value, item: &Value) -> Result<Value> {
             .map_err(|err| Error::invalid(format!("无法写入或清理 {} · {err}", dir.display())))?;
     }
     let free_mb = devflow_host::available_bytes(dir)? / (1024 * 1024);
-    let minimum = binding.min_free_mb.unwrap_or(1).max(1);
+    let default_mb = if row["input"]["gitManaged"] == true {
+        WORKTREE_RESERVE_MB
+    } else {
+        1
+    };
+    let minimum = binding.min_free_mb.unwrap_or(default_mb).max(1);
     if free_mb < u64::from(minimum) {
         return Err(Error::invalid(format!(
             "磁盘空间不足 · {} 剩余 {free_mb} MiB，需要 {minimum} MiB",

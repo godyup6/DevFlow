@@ -334,6 +334,35 @@ pub(super) fn check_dispatch(row: &Value, route: &Value) -> Result<()> {
     ))
 }
 
+pub(super) fn request_recovery(
+    tx: &Transaction,
+    row: &Value,
+    report: &Value,
+    budget: &Value,
+) -> Result<Option<Value>> {
+    let summary = string(&report["summary"])?
+        .chars()
+        .take(2000)
+        .collect::<String>();
+    if super::contains_credentials(&summary)
+        || super::contains_credentials(&report["pendingScenarios"].to_string())
+    {
+        return Ok(None);
+    }
+    let run = string(&row["run"])?;
+    let strategies: Vec<_> = budget["attempts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["strategy"].as_str())
+        .collect();
+    let body = json!({"kind":"recovery","sender":actor(row)?,"senderRun":run,
+        "generation":row["generation"],"phase":row["phase"],"summary":summary,
+        "attemptedStrategies":strategies,"remaining":budget["remaining"],
+        "pendingScenarios":report.get("pendingScenarios").unwrap_or(&budget["pendingScenarios"])});
+    Ok(Some(inbox::deliver(tx, run, "main", None, body)?))
+}
+
 // Persist only the routing fields and a short summary. Evidence, patches and
 // lease credentials remain on the original run.
 pub(super) fn report(tx: &Transaction, run: &str, kind: &str, detail: &Value) -> Result<()> {

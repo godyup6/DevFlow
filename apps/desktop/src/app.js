@@ -963,6 +963,11 @@ function restoreArchive(id){
     ${field(tr('恢复后的工作流名称'),textInput('title',suggestion))}`,tr('恢复工作流'),form=>restoreAs(form.get('title').trim()))
   modal.querySelector('input').select()
 }
+function worktreeField(mode,inherit=false){
+  const options={isolated:tr('按任务独立'),shared:tr('同仓串行共享')}
+  const choices=inherit?{inherit:tr('继承工作流'),...options}:options
+  return field(tr('Git 工作树策略'),`<select name="worktreeMode">${ruleOptions(choices,mode||(inherit?'inherit':'isolated'))}</select>`)
+}
 function setup(create,categoryId){
   if(storage.noGroup)return editProjectGroup()
   const settings=create?{}:active
@@ -978,6 +983,8 @@ function setup(create,categoryId){
       <span class="note">${tr('留空沿用组别规则，填写后仅对当前工作流生效。')}</span>
     </div>
     ${field(tr('增强模式'),selectBox('enhancement',[tr('普通'),tr('Swarm 并行执行')],swarm?1:0))}
+    ${worktreeField(settings.worktreeMode)}
+    <p class="note">${tr('同一任务在开发、验收和返工时复用工作树。共享时，同一工作流、平台和仓库的任务依次执行，适合多场景测试。新设置对后续入队的任务生效。')}</p>
     <section id="swarmSettings" ${swarm?'':'hidden'}>
       ${sourcePolicyField(settings,true)}
       <p class="note">${tr('原生子代理由在线总 Agent 委派。来源设置用于开发和返工，独立验收使用新会话。')}</p>
@@ -1006,6 +1013,7 @@ function setup(create,categoryId){
       if(!roles.includes('开发'))return fail(tr('请至少选择一个开发平台'))
       if(flowNameTaken(name,create?null:active.id))return fail(tr('已有同名工作流'))
       const config={name,platforms,categoryId,mode:['manual','semi','auto'][mode],roles}
+      if(form.get('worktreeMode')!==(settings.worktreeMode??'isolated'))config.worktreeMode=form.get('worktreeMode')
       if(rule!==(settings.splitRule??''))config.splitRule=rule
       const prior=create?defaultAssistance:effectiveAssistance(active)
       const assistance=readAssistance(form,prior)
@@ -1037,6 +1045,7 @@ function setup(create,categoryId){
         if(seed===2){
           const flow={...template(name,Number(categoryId==='technical')),categoryId,mode,roles,enhancement:config.enhancement,...limits}
           if(config.assistance)flow.assistance=config.assistance
+          if(config.worktreeMode)flow.worktreeMode=config.worktreeMode
           if(sourcePolicy!=='inherit')flow.sourcePolicy=sourcePolicy
           data.flows.push(flow)
           return open(flow)
@@ -1049,7 +1058,7 @@ function setup(create,categoryId){
       if(session===undefined)return
       const bindingChanged=JSON.stringify(session)!==JSON.stringify(active.mainAgent??null)
       const configChanged=config.assistance!=null||added.length>0||config.maxSubflowDepth!=null||name!==active.name||categoryId!==initialCategory||config.splitRule!=null||mode!==active.mode||
-        config.enhancement!==(active.enhancement??'normal')||config.sourcePolicy!=null||swarmLimits.some(key=>key in config)||
+        config.enhancement!==(active.enhancement??'normal')||config.sourcePolicy!=null||config.worktreeMode!=null||swarmLimits.some(key=>key in config)||
         roles.some((role,i)=>role!==active.roles[i])
       if(!bindingChanged&&!configChanged){
         setAppearance(appearance)
@@ -1195,6 +1204,7 @@ function nodeFields(n){
     ${field(tr('执行 Agent'),agentSelect(n.inheritAgent?'':n.agent,tr('按平台 · 默认 ')+(n.inheritAgent?n.agent:projectConfig.defaultAgent)))}
     </div>
     ${nodeTargetFields(n)}
+    ${worktreeField(n.worktreeMode,true)}
     ${field(tr('Codex CLI · 隔离任务联网'),`<select name="taskNetwork">${ruleOptions({inherit:tr('继承项目组'),allow:tr('允许联网'),deny:tr('限制联网')},n.taskNetwork||'inherit')}</select>`)}
     <section class="acceptance-fields col">
       ${field(tr('验收方式'),`<select name="acceptanceMode">${ruleOptions(acceptanceModes,policy.mode||'basic')}</select>`)}
@@ -1219,6 +1229,7 @@ function readNodeFields(form,node){
   const fields={name:form.get('name'),icon:Object.keys(palette)[+form.get('icon')],
     goal:form.get('goal').trim(),requirements:form.get('requirements'),materials:projectLines(form.get('materials')),
     taskNetwork:form.get('taskNetwork')||'inherit',
+    worktreeMode:form.get('worktreeMode')||'inherit',
     checks,targetRoles,targetDirectories:readTargetDirectories(form,targetRoles),
     skills:skills.length?skills:undefined,inheritAgent:!agent,
     agent:agent||(node.inheritAgent?node.agent:projectConfig.defaultAgent),acceptance:undefined}
@@ -1338,6 +1349,7 @@ function inspectDraft(n){
     checkpointInput(input)
     const fields=new FormData(form)
     Object.assign(n,readNodeFields(fields,n),{solution:fields.get('solution')})
+    if(n.worktreeMode==='inherit')delete n.worktreeMode
     if(input.closest('.node-targets'))draw()
     if(input.name==='icon')frames.get(n.id).el.querySelector('.badge').outerHTML=badge(n)
     refreshDraft(n)
@@ -1569,6 +1581,7 @@ function readWorkflowGraph(raw){
     t.x=Number.isFinite(s.x)?s.x:0;t.y=Number.isFinite(s.y)?s.y:0
     Object.assign(t,cardSize(s,false),cardSize(s,true))
     if(agents.includes(s.agent))t.agent=s.agent
+    if(['isolated','shared'].includes(s.worktreeMode))t.worktreeMode=s.worktreeMode
     t.checks=s.checks.map(c=>string(c,1000))
     for(const key of ['goal','requirements']){
       if(s[key]==null)continue
@@ -1654,6 +1667,7 @@ function readWorkflowGraph(raw){
   f.roles=raw.roles
   f.mode=modes[raw.mode]?Number(raw.mode):1
   if(raw.enhancement==='swarm')f.enhancement='swarm'
+  if(['isolated','shared'].includes(raw.worktreeMode))f.worktreeMode=raw.worktreeMode
   if(raw.sourcePolicy!=null){
     if(!Object.hasOwn(sourcePolicies,raw.sourcePolicy))throw Error()
     f.sourcePolicy=raw.sourcePolicy
@@ -1783,6 +1797,7 @@ function handle(action,id,context=null){
     case 'groupArchives':showProjectGroups(true);break
     case 'newGroup':editProjectGroup();break
     case 'editGroup':editProjectGroup(id);break
+    case 'worktreeStorage':showWorktreeStorage();break
     case 'switchGroup':if(id!==data.groupId)changeProject({action:'switch',id});break
     case 'flowOptions':menu();break
     case 'swarmPanel':showSwarm();break
@@ -1823,6 +1838,7 @@ function handle(action,id,context=null){
     case 'renewTask':locked(()=>renewTask(runCache.get(id)));break
     case 'linkDelivery':linkDelivery(runCache.get(id));break
     case 'runDetails':runDetails(runCache.get(id));break
+    case 'restoreWorktree':locked(()=>restoreWorktree(id));break
     case 'gitCommit':showGitCommit(id);break
     case 'cancelRun':cancelRun(runCache.get(id));break
     case 'acceptRun':case 'rejectRun':decideRun(runCache.get(id),action==='acceptRun');break

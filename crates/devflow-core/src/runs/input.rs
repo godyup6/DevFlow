@@ -183,6 +183,7 @@ impl Inputs {
             "parent",
             "enhancement",
             "sourcePolicy",
+            "worktreeMode",
             "maxConcurrency",
             "maxPerProvider",
         ]

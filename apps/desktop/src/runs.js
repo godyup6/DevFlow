@@ -1,6 +1,7 @@
 'use strict'
 
 const runNames=localizedLabels({
+  recovery:'自主恢复',recovery_requested:'请求恢复建议',recovery_stopped:'恢复已停止',
   assistance_resumed:'恢复后台',assistance:'权限协助',checkpoint:'开发检查点',assistance_received:'总 Agent 签收',assistance_delivery:'审批投递',assistance_result:'协助结果',
   waiting:'等待子工作流验收',integrating:'开始父级集成',replanned:'已调整后续任务',split:'已拆分子工作流',
   delegated:'已委派',notified:'已发送消息',coordinated:'Agent 协调结果',git_interrupted:'Git 集成中断',
@@ -10,7 +11,8 @@ const runNames=localizedLabels({
   heartbeat:'续租',handoff:'已交接',released:'已退回待领取队列',delivered:'Agent 已接手',
   advanced:'已创建下一项',paused:'调度暂停',
   environment:'环境检查',task_notice:'任务通知',blocked:'已阻塞',unblocked:'已解除阻塞',progress:'执行进度',workflow_paused:'工作流已暂停',
-  resumed:'已恢复调度',retried:'已重新发起',code_linked:'已关联关键代码'
+  resumed:'已恢复调度',retried:'已重新发起',code_linked:'已关联关键代码',
+  workspace_removed:'已回收工作树',workspace_retained:'已保留工作树',workspace_restored:'已重建验收工作区'
 })
 const runCache=new Map()
 const openRuns=new Map()
@@ -42,7 +44,13 @@ function delegationSummary(assignment){
   return parts.join(' · ')
 }
 function runLabel(run){
-  if(run.assistance)return assistanceLabel(run.assistance)
+  const recovery=run.progress?.recovery
+  if(run.status==='claimed'&&!expiredRun(run)&&recovery&&
+      (!liveAssistance(run)||run.assistance.status==='assisting'&&recovery.requestId===run.assistance.requestId)){
+    const label=recoveryLabels[recovery.stage]
+    if(label)return recovery.round?label+' · '+recovery.round+'/'+recovery.limit:label
+  }
+  if(liveAssistance(run))return assistanceLabel(run.assistance)
   const label=runStateLabel(run)
   if(run.failureKind==='environment')return tr('环境阻塞')
   if(run.failureKind==='verification'&&run.phase!=='verify')return tr('验收失败')
@@ -53,6 +61,9 @@ function runLabel(run){
   if(run.phase==='repair')return tr('返工 ')+run.repairs+' · '+label
   return label
 }
+const recoveryLabels=localizedLabels({
+  diagnosing:'正在诊断',recovering:'正在恢复',retesting:'正在补测',coordinating:'等待总 Agent 恢复建议',stopped:'恢复已停止'
+})
 function runStateLabel(run){
   if(run.workflowPaused&&(run.status==='queued'||expiredRun(run)))return tr('调度暂停')
   const assignment=activeDelegation(run)
@@ -126,7 +137,8 @@ function retryFailed(id){
     <p>${escapeHTML(failureReason(run))}</p>
     <p class="note">${tr('沿用原方案和失败原因。隔离任务按节点设置和项目组默认值决定联网权限。')}</p>
     ${canSwitch?`<label class="check"><input type="checkbox" name="useMain">${tr('交给总 Agent 原会话接手 ·')} ${escapeHTML(providerNames[main.provider])}</label>`:''}
-    ${run.canResumeWorkspace?field(tr('Git 工作区'),`<select name="workspace"><option value="new">${tr('全新工作区')}</option><option value="resume">${tr('沿用原工作区，保留修改和依赖')}</option></select>`):''}
+    ${run.canResumeWorkspace?field(tr('Git 工作区'),`<select name="workspace"><option value="new">${tr('全新工作区，回收旧工作区')}</option><option value="resume">${tr('沿用原工作区，保留修改和依赖')}</option></select>`):''}
+    ${run.workspaceRemoved?`<p class="note">${tr('原工作区已回收，本次将使用全新工作区。')}</p>`:''}
     ${field(tr('补充执行指令'),'<textarea name="note" rows="3" maxlength="1000"></textarea>')}`,
     tr('重试任务'),form=>locked(async()=>{
       const result=await services.retryRun({project:data.groupId,requestId:uid(),run:id,instruction:form.get('note').trim(),reuseWorkspace:form.get('workspace')==='resume',mainSession:form.has('useMain')?main.sessionId:null})
@@ -154,7 +166,7 @@ function displayState(node,i,index){
     }
     return index!=null&&index!==node.live[i]?'ready':node.states[i]
   }
-  if(run.assistance)return run.assistance.status==='assisting'?'assisting':'permission'
+  if(liveAssistance(run))return run.assistance.status==='assisting'?'assisting':'permission'
   if(run.status==='review')return 'verify'
   if(run.status==='waiting')return 'waiting'
   if(run.status==='blocked'||run.workflowPaused&&(run.status==='queued'||expiredRun(run)))return 'blocked'
@@ -169,19 +181,21 @@ async function syncRuns(){
   runSequence=update.sequence
   let changed=false
   const failures=[]
+  const decisions=[]
   for(const run of update.runs){
     const previous=runCache.get(run.run)
     if(!initial&&run.status==='failed'&&previous?.status!=='failed')failures.push(run)
     const visible=active&&(run.workflow===active.id||data.flows.some(flow=>flow.id===run.workflow&&flow.parent?.workflow===active.id))
-    if(!initial&&run.assistance&&run.assistance.status!==previous?.assistance?.status&&
-      (!previous?.assistance||['user','paused'].includes(run.assistance.status)))toast(run.nodeName+' · '+assistanceLabel(run.assistance))
+    if(!initial&&!macDesktop&&waitingForUser(run)&&
+      (run.assistance.requestId!==previous?.assistance?.requestId||run.assistance.status!==previous?.assistance?.status))decisions.push(run)
     if(visible&&(JSON.stringify(previous?.assistance)!==JSON.stringify(run.assistance)||previous?.status!==run.status||previous?.failureNotice?.status!==run.failureNotice?.status||
       previous?.autoPending!==run.autoPending||previous?.taskNotice?.requestId!==run.taskNotice?.requestId||
       previous?.taskNotice?.status!==run.taskNotice?.status||previous?.taskNotice?.warning!==run.taskNotice?.warning||
       previous?.failureNotice?.warning!==run.failureNotice?.warning||previous?.generation!==run.generation||previous?.phase!==run.phase||
       previous?.delegation?.id!==run.delegation?.id||
       previous?.execution?.mode!==run.execution?.mode||previous?.execution?.agent!==run.execution?.agent||previous?.pendingListener!==run.pendingListener||previous?.workflowPaused!==run.workflowPaused||previous?.blockReason!==run.blockReason||
-      previous?.progress?.summary!==run.progress?.summary||previous?.progress?.percent!==run.progress?.percent))changed=true
+      previous?.progress?.summary!==run.progress?.summary||previous?.progress?.percent!==run.progress?.percent||
+      JSON.stringify(previous?.progress?.recovery)!==JSON.stringify(run.progress?.recovery)))changed=true
     runCache.set(run.run,run)
   }
   openRuns.clear()
@@ -194,6 +208,10 @@ async function syncRuns(){
   }
   updateFailureCount()
   const fresh=failures.filter(run=>latestRuns.get(runSlot(run))===run)
+  if(decisions.length&&!fresh.length){
+    const first=decisions[0]
+    toast(decisions.length===1?first.nodeName+' · '+assistanceLabel(first.assistance):tr('{0} 项权限协助需要你处理',decisions.length))
+  }
   if(fresh.length){
     const first=fresh[0]
     toast(fresh.length===1?`${first.nodeName} · ${runLabel(first)}，${failureReason(first).slice(0,88)}`:`${fresh.length} ${tr('项任务失败，点击顶部查看详情')}`)
@@ -228,17 +246,18 @@ async function pollRuns(){
   if(!storage.ready)return
   try{
     const changed=await syncRuns()
-    const requests=modal.open&&$('assistance-items')
-    if(requests){
-      const markup=assistanceItems()
-      if(requests.markup!==markup){requests.innerHTML=markup;requests.markup=markup}
-    }
+    if(modal.open)refreshAssistanceDialog()
     const list=modal.open&&$('failure-list')
     if(list){
       const markup=currentFailures().map(run=>failureNote(run,true)).join('')||`<p>${tr('当前没有失败任务')}</p>`
       if(list.markup!==markup){list.innerHTML=markup;list.markup=markup}
     }
     for(const r of runCache.values()){
+      if(r.assistance&&!liveAssistance(r)){
+        delete r.assistance
+        updateFailureCount()
+        pendingRunDraw=true
+      }
       if(r.workflow===active?.id&&r.expired!==expiredRun(r)){
         r.expired=expiredRun(r)
         pendingRunDraw=true
@@ -349,7 +368,7 @@ function confirmTasks(choices,workflow=false,notice=''){
         <b>${platformName(i)} · ${escapeHTML(node.name)}</b></span>
       <span>${tr('方案')} ${planLetter(node,index)} · ${escapeHTML(plan.title)}</span>
       <span class="muted small">${escapeHTML(preferredAgent)} · ${escapeHTML(node.checks.map(checkName).join(tr('、')))}</span>
-      <span class="small">${escapeHTML(acceptanceLabel(node))}</span>
+      <span class="small">${escapeHTML(acceptanceLabel(node))}${(node.worktreeMode??active.worktreeMode)==='shared'?' · '+tr('同仓串行共享'):''}</span>
     </label>`
   }).join('')
   const custom=advance&&active.nodes.some(node=>node.targetRoles)
@@ -365,7 +384,7 @@ function confirmTasks(choices,workflow=false,notice=''){
       `<p class="note">${tr('普通 Git 子任务通过后应用到本地目标分支。含临时分支的子图将逐级集成。')}</p>`
   }
   dialog(workflow?tr('运行工作流'):tr('执行此节点'),`<div class="row">${tag(modes[active.mode]+tr('模式'),'on')}${tag(tr('当前草稿'))}</div>
-    ${swarm?`<p class="note">Swarm · ${sourcePolicies[effectiveSourcePolicy(active)]} ${tr('· 总并发')} ${active.maxConcurrency??projectConfig.maxConcurrency} ${tr('· 同一提供商')} ${active.maxPerProvider??projectConfig.maxPerProvider}${tr('。同仓 Git 任务独立开发，普通目录重叠写入时排队。')}</p>`:''}
+    ${swarm?`<p class="note">Swarm · ${sourcePolicies[effectiveSourcePolicy(active)]} ${tr('· 总并发')} ${active.maxConcurrency??projectConfig.maxConcurrency} ${tr('· 同一提供商')} ${active.maxPerProvider??projectConfig.maxPerProvider}</p>`:''}
     ${notice}${rows}${later}${executionFields(null,swarm&&advance,!workflow)}<p class="note">${tr('按当前草稿创建所选任务。')}${description}</p>`,
     tr('创建任务'),form=>{
       const chosen=form.getAll('target').map(Number)
@@ -578,12 +597,21 @@ function assistanceReceipt(detail){
 function assistanceEvidence({summary,evidence,files,next}){
   return {summary,evidence,files,next}
 }
+function recoveryReceipt(detail){
+  const {completedScenarios,pendingScenarios}=detail.report
+  const lines=[
+    completedScenarios?.length&&tr('已测场景')+'　'+completedScenarios.join(tr('、')),
+    pendingScenarios?.length&&tr('待补测场景')+'　'+pendingScenarios.join(tr('、')),
+    detail.source!=='diagnosis'&&detail.strategy
+  ]
+  return {...assistanceEvidence(detail.report),next:lines.filter(Boolean).join('\n')||detail.report.next}
+}
 function runCard(run,view){
   const reviewing=run.status==='review'
   const agent=runAgent(run)
   const assignment=activeDelegation(run)
   const source=run.source==='draft'?tr('草稿 r'):tr('发布 v')
-  const actions=run.assistance?[]:taskActions(run)
+  const actions=liveAssistance(run)?[]:taskActions(run)
   if(run.status==='failed'&&!run.workflowPaused&&latestRuns.get(runSlot(run))===run){
     actions.push(button('retryFailed',tr('重试任务'),'link',run.run))
   }else if(reviewing){
@@ -612,6 +640,7 @@ function runCard(run,view){
     ${run.execution&&!(run.instanceId&&run.execution.mode==='pending')?`<small>${escapeHTML(executionLabel(run.execution))}</small>`:''}
     ${run.execution?.sandbox?`<small>${tr('Codex 沙箱 ·')} ${escapeHTML(run.execution.sandbox)} · ${run.execution.taskNetworkAccess?tr('允许联网'):tr('网络受限')}</small>`:''}
     ${assistancePanel(run)}
+    ${run.status==='claimed'&&run.progress?.recovery?.pendingScenarios?.length?`<small>${tr('待补测场景')}　${escapeHTML(run.progress.recovery.pendingScenarios.join(tr('、')))}</small>`:''}
     ${failureDelivery(run)}
     ${run.execution?.sessionId&&run.execution.mode!=='cli'?`<small>${run.execution.request?.sessionPolicy==='fixed'?tr('指定会话'):tr('建议续接')} · ${escapeHTML(run.execution.sessionId)}</small>`:''}
     ${run.execution?.mode==='session'&&openRun(run)?deliveryActions(run.execution.requestId):''}
@@ -736,14 +765,34 @@ function environmentSummary(detail){
   }
   return lines.join('\n')
 }
-function workspaceSummary(workspace){
+function workspaceSummary(workspace,mode){
   const lines=workspace.bindings.filter(b=>b.role!=='仅参考').map(b=>b.directory)
+  if(mode==='shared')lines.unshift(tr('同仓串行共享'))
   for(const repo of workspace.repositories||[]){
     lines.push(tr('基线 ')+repo.base.slice(0,10)+' → '+(repo.staged?tr('父级临时分支'):repo.branch))
+    if(repo.reusedFrom)lines.push(tr('沿用已有工作树'))
+    else if(repo.clonedBytes)lines.push(tr('写入时复制 · {0}',worktreeSize(repo.clonedBytes)))
     if(repo.incoming)lines.push(tr('子图集成 ')+repo.incoming.tip.slice(0,10))
     if(repo.conflicts?.length)lines.push(tr('领取时的冲突文件　')+repo.conflicts.join(tr('、')))
   }
   return lines.join('\n')
+}
+const cleanupReasons=localizedLabels({
+  superseded:'已验收的旧副本',staged_cache:'子任务已验收，清理构建缓存',
+  retry:'全新重试',expired:'保留期已满',downstream:'直接下游已全部验收',workflow:'工作流已全部验收',
+  parent:'父任务已集成验收',manual:'手动清理'
+})
+function cleanupSummary(detail){
+  const reason=cleanupReasons[detail.reason]
+  const protection=detail.protection==='changed'?tr('工作区状态已变化'):worktreeReasons[detail.protection]
+  const reclaimed=detail.bytes?tr('已清理 {0}',worktreeSize(detail.bytes)):''
+  return [reason,protection,reclaimed,detail.root].filter(Boolean).join(' · ')
+}
+async function restoreWorktree(run){
+  toast(tr('正在核对并重建验收工作区…'))
+  const result=await services.restoreWorktree(run)
+  if(result.opened&&result.roots.length===1)toast(tr('已打开验收工作区'))
+  else dialog(tr('验收工作区'),`<pre>${escapeHTML(result.roots.join('\n'))}</pre>`)
 }
 async function runDetails(run,previous=null){
   try{
@@ -757,9 +806,12 @@ async function runDetails(run,previous=null){
       const actor=reviewing?(e.detail.reviewer||tr('人工验收')):e.agent
       const detail=['failure_notice','task_notice'].includes(e.kind)?{summary:tr('总会话 · ')+deliveryLabel(e.detail)}:
         e.kind==='assistance_result'?assistanceReceipt(e.detail):
+        ['recovery','recovery_requested'].includes(e.kind)?recoveryReceipt(e.detail):
         e.kind==='checkpoint'?{summary:e.detail.summary,next:e.detail.permission?.reason}:
         e.kind.startsWith('assistance')?{summary:e.detail.summary}:
-        e.kind==='workspace'?{summary:workspaceSummary(e.detail)}:
+        e.kind==='workspace'?{summary:workspaceSummary(e.detail,run.worktreeMode)}:
+        e.kind==='workspace_restored'?{summary:e.detail.repositories.map(repo=>repo.root).join('\n')}:
+        ['workspace_removed','workspace_retained'].includes(e.kind)?{summary:cleanupSummary(e.detail)}:
         e.kind==='environment'?{summary:environmentSummary({summary:tr('执行环境检查通过'),environment:e.detail})}:
         e.kind==='progress'&&Array.isArray(e.detail.environment)?{summary:environmentSummary(e.detail)}:
         e.kind==='delivered'?{summary:e.detail.listener}:
@@ -772,7 +824,10 @@ async function runDetails(run,previous=null){
       return `<div class="log"><h3>${escapeHTML(runNames[e.kind]||e.kind)} ${escapeHTML(actor)}</h3>
         ${reportBody(detail,run.run)}<small>${time}${e.generation?' · '+tr('第 {0} 次领取',e.generation):''}</small></div>`
     }).join('')
-    const body=runCard(run,'details')+taskDefinitionPanel(context.taskDefinition,context.description)+consoleView+`
+    const restore=run.status==='accepted'&&(context.workspaceRemoved||events.some(e=>e.kind==='workspace_removed'))
+      ?`<div class="row">${button('restoreWorktree',tr('打开验收工作区'),'btn',run.run)}
+        <small class="muted">${tr('按需从方案快照重建，自动清理开启时保留 24 小时。')}</small></div>`:''
+    const body=runCard(run,'details')+restore+taskDefinitionPanel(context.taskDefinition,context.description)+consoleView+`
       <section class="col">
         <div class="between"><h3>${tr('Agent 会话')}</h3>${button('copyContext',icon('Copy',13)+tr('复制上下文'),'link',run.run)}</div>
         ${sessions.map(e=>sessionCard(run,e)).join('')}
@@ -925,21 +980,34 @@ function assistanceLabel(ticket){
 }
 
 const assistanceActions=localizedLabels({approve:'批准前台协助',background:'原权限重试',network:'允许单次联网',reject:'拒绝',resume:'恢复后台'})
-function assistancePanel(run,controls=true){
-  const ticket=run.assistance
-  if(!ticket)return ''
-  const {requestId,status,permission,policy,decision,deadline}=ticket
-  const {command,workingDirectory,checkpoint,operation,reason,capabilities,expectedArtifacts,networkScope}=permission
+function liveAssistance(run){
+  return run.assistance&&run.status==='claimed'&&!expiredRun(run)&&run.assistance.deadline*1000>Date.now()
+}
+function waitingForUser(run){
+  return liveAssistance(run)&&['user','paused'].includes(run.assistance.status)
+}
+function assistanceChoices(ticket){
+  const {status,policy,decision,permission:{capabilities}}=ticket
   const approved=decision?.action==='approve'
   const ready=['user','created','sending','queued','waiting','received','failed','reconcile'].includes(status)
   const choices=[]
   if(status==='paused')choices.push('resume')
   if(ready&&!approved){
+    if(ticket.canRetryCache)choices.push('background')
+    if(ticket.canNetwork||ticket.canConfirmNetwork)choices.push('network')
     if(policy.scope!=='background'&&!(ticket.networkDenied&&capabilities?.includes('network')))choices.push('approve')
-    if(ticket.canNetwork)choices.push('network')
-    choices.push('background')
+    if(!ticket.canRetryCache)choices.push('background')
   }
   if(ready||status==='approved')choices.push('reject')
+  return choices
+}
+function assistancePanel(run,controls=true){
+  const ticket=run.assistance
+  if(!liveAssistance(run))return ''
+  const {requestId,status,permission,policy,decision,deadline}=ticket
+  const {command,workingDirectory,checkpoint,operation,reason,capabilities,expectedArtifacts,networkScope}=permission
+  const ready=['user','created','sending','queued','waiting','received','failed','reconcile'].includes(status)
+  const choices=run.workflowPaused?[]:assistanceChoices(ticket)
   const detail=(label,value)=>value?`<div><small>${escapeHTML(label)}</small><p>${escapeHTML(value)}</p></div>`:''
   return `<section class="assistance col">
     <div class="between"><strong>${escapeHTML(assistanceLabel(ticket))}</strong>${tag(assistanceScopes[policy.scope],'wait')}</div>
@@ -950,7 +1018,8 @@ function assistancePanel(run,controls=true){
     ${detail(tr('执行目录'),workingDirectory)}
     ${detail(tr('申请能力'),capabilities?.join(tr('、')))}
     ${capabilities?.includes('network')?detail(tr('联网用途'),networkPurposes[networkScope]||tr('未指定用途，需核实范围')):''}
-    ${ticket.canNetwork?detail(tr('单次后台联网'),tr('覆盖下一个后台进程的所有操作')):''}
+    ${ticket.canNetwork||ticket.canConfirmNetwork?detail(tr('单次后台联网'),tr('覆盖下一个后台进程的所有操作')):''}
+    ${ticket.canRetryCache?detail(tr('原权限重试'),tr('为下一次后台构建分配临时可写缓存，进程结束后回收。')):''}
     ${detail(tr('检查点'),checkpoint)}
     ${detail(tr('预期产物'),expectedArtifacts?.join(tr('、')))}
     ${detail(tr('审批意见'),decision?.note)}
@@ -964,31 +1033,99 @@ function assistancePanel(run,controls=true){
       key==='reject'?'link danger':'btn',JSON.stringify([key,requestId]))).join('')}</div>`:''}
   </section>`
 }
-const pendingAssistance=()=>[...runCache.values()].filter(run=>run.assistance&&run.status==='claimed')
-function assistanceItems(){
-  return pendingAssistance().map(run=>{
-    const flow=data.flows.find(item=>item.id===run.workflow)
-    return `<section class="col"><div class="between">${ell([flow?.name,run.nodeName,runPlatform(run)].filter(Boolean).join(' · '))}
+const pendingAssistance=()=>[...runCache.values()].filter(run=>
+  liveAssistance(run)&&latestRuns.get(runSlot(run))===run)
+function batchEligible(run){
+  const ticket=run.assistance
+  return waitingForUser(run)&&!run.workflowPaused&&run.phase!=='verify'&&!ticket.requiresVerifier&&
+    !ticket.canTakeover&&ticket.permission.networkScope!=='upload'
+}
+function assistanceTitle(run){
+  const flow=data.flows.find(item=>item.id===run.workflow)
+  return [flow?.name,run.nodeName,runPlatform(run)].filter(Boolean).join(' · ')
+}
+function assistanceItems(runs){
+  return runs.map(run=>{
+    const title=ell(assistanceTitle(run))
+    const select=batchEligible(run)
+      ?`<label class="check"><input type="checkbox" name="approval" value="${escapeHTML(run.assistance.requestId)}">${title}</label>`
+      :title
+    return `<section class="col"><div class="between">${select}
       ${button('failureDetails',tr('执行详情'),'link',run.run)}</div>${assistancePanel(run)}</section>`
   }).join('')||`<p>${tr('当前没有待处理的协助请求')}</p>`
 }
-function showAssistance(){
-  dialog(tr('项目组权限协助'),`<div id="assistance-items" class="stack">${assistanceItems()}</div>`)
+function updateBatchActions(panel,runs){
+  const boxes=[...panel.querySelectorAll('[name=approval]')]
+  const selected=new Set(boxes.filter(box=>box.checked).map(box=>box.value))
+  const chosen=runs.filter(run=>selected.has(run.assistance.requestId)&&batchEligible(run))
+  const first=chosen[0]
+  const compatible=run=>!first||run.workflow===first.workflow&&run.assistance.status===first.assistance.status
+  const available=new Set(runs.filter(compatible).map(run=>run.assistance.requestId))
+  for(const box of boxes)box.disabled=!available.has(box.value)
+  const bar=$('assist-batch')
+  bar.hidden=!first
+  if(!first)return
+  const choices=assistanceChoices(first.assistance).filter(key=>
+    chosen.every(run=>assistanceChoices(run.assistance).includes(key)))
+  const ids=chosen.map(run=>run.assistance.requestId)
+  bar.innerHTML=ell(tr('已选 {0} 项',ids.length))+(ids.length===1
+    ? `<small>${tr('可继续勾选同一工作流的同类申请')}</small>`
+    : choices.map(key=>button('assistDecision',assistanceActions[key],key==='reject'?'link danger':'btn',
+        JSON.stringify([key,ids]))).join(''))
+}
+function refreshAssistanceDialog(){
+  const review=$('assist-review')
+  if(review&&!modal.querySelector('[type=submit]').disabled&&!review.isCurrent()){
+    finish(tr('申请已结束或状态已变化'))
+    return
+  }
+  const panel=$('assistance-items')
+  if(!panel)return
+  const runs=pendingAssistance().filter(run=>!panel.workflow||run.workflow===panel.workflow&&waitingForUser(run))
+  runs.sort((a,b)=>Number(waitingForUser(b))-Number(waitingForUser(a)))
+  const markup=assistanceItems(runs)
+  if(panel.markup===markup)return
+  const checked=new Set([...panel.querySelectorAll('[name=approval]:checked')].map(box=>box.value))
+  panel.innerHTML=markup
+  panel.markup=markup
+  for(const box of panel.querySelectorAll('[name=approval]'))box.checked=checked.has(box.value)
+  panel.onchange=()=>updateBatchActions(panel,runs)
+  updateBatchActions(panel,runs)
+}
+function showAssistance(workflow){
+  const flow=data.flows.find(item=>item.id===workflow)
+  dialog(flow?flow.name+' · '+tr('处理权限申请'):tr('项目组权限协助'),
+    '<div class="row assist-batch" id="assist-batch" hidden></div><div id="assistance-items" class="stack"></div>','',null,true)
+  $('assistance-items').workflow=workflow
+  refreshAssistanceDialog()
 }
 function confirmAssistance(action,requestId){
-  const run=pendingAssistance().find(item=>item.assistance.requestId===requestId)
-  if(!run)return sessionNotice(tr('申请已结束，请刷新运行记录'))
+  const ids=Array.isArray(requestId)?requestId:[requestId]
   const group=data.groupId
+  const pending=pendingAssistance()
+  const runs=ids.map(id=>pending.find(item=>item.assistance.requestId===id))
+  const run=runs[0]
+  const batch=runs.length>1
+  const isCurrent=()=>group===data.groupId&&runs.every((original,index)=>{
+    const current=original&&runCache.get(original.run)
+    return current&&latestRuns.get(runSlot(current))===current&&liveAssistance(current)&&!current.workflowPaused&&
+      current.assistance.requestId===ids[index]&&current.assistance.status===original.assistance.status&&
+      assistanceChoices(current.assistance).includes(action)&&(!batch||batchEligible(current)&&current.workflow===run.workflow)
+  })
+  if(!run||!isCurrent())return sessionNotice(tr('申请已结束，请刷新运行记录'))
   const label=assistanceActions[action]
-  const remember=action==='approve'&&run.assistance.canRemember
+  const remember=!batch&&action==='approve'&&run.assistance.canRemember
   const help={
     network:tr('仅下一次后台进程可以联网，适用于本次隔离工作区的全部操作。'),
     approve:run.assistance.canTakeover?tr('允许总 Agent 代执行或接管整个开发任务。'):tr('总 Agent 领取后在指定工作区执行，宿主可能另外要求批准。'),
     background:tr('在当前权限范围内重试受阻操作。'),reject:tr('本次执行将停止，保留工作区和检查点。'),resume:tr('将前台证据交回后台执行器继续开发。')
   }
+  if(action==='background'&&runs.every(item=>item.assistance.canRetryCache))help.background=tr('为下一次后台构建分配临时可写缓存，进程结束后回收。')
   if(run.assistance.requiresVerifier)help.approve=tr('请选择未参与开发的独立桌面会话。批准后由该会话领取并提交验收证据。')
   else if(run.phase==='verify'&&run.assistance.policy.verificationSession)help.approve=tr('批准后由指定的独立验收会话领取并提交证据。')
-  dialog(label+' · '+run.nodeName,`${assistancePanel(run,false)}<p>${help[action]}</p>
+  const title=batch?tr('已选 {0} 项',runs.length):run.nodeName
+  const details=runs.map(item=>(batch?ell(assistanceTitle(item)):'')+assistancePanel(item,false)).join('')
+  dialog(label+' · '+title,`<div id="assist-review" class="stack">${details}</div><p>${help[action]}</p>
     ${action==='approve'&&run.assistance.requiresVerifier?verifierFields():''}
     ${remember?`<label class="check"><input type="checkbox" name="rememberWorkflow">${tr('成功后在本工作流记住相同目录、命令和权限的前台操作，可在工作流设置中撤销。')}</label>`:''}
     ${action==='resume'?'':field(tr('审批意见'),`<textarea name="note" maxlength="1000" required>${label}</textarea>`)}`,
@@ -1005,12 +1142,22 @@ function confirmAssistance(action,requestId){
           if(!decision.session){submit.disabled=false;return}
         }
         if(action!=='resume')decision.note=form.get('note').trim()
-        await services.decideAssistance({group,requestId,decision})
+        if(!isCurrent())return finish(tr('申请已结束或状态已变化'))
+        let pendingDelivery=0
+        if(batch){
+          pendingDelivery=await services.decideAssistanceBatch({group,workflow:run.workflow,requestIds:ids,decision})
+        }else await services.decideAssistance({group,requestId:ids[0],decision})
         if(data.groupId!==group)return
-        await syncRuns()
-        if(submit.isConnected)finish(tr('已提交 · ')+label)
+        if(submit.isConnected&&modal.open)finish(pendingDelivery
+          ?tr('审批已提交，{0} 项等待重新投递',pendingDelivery):tr('已提交 · ')+label)
+        await pollRuns()
       }catch(error){
-        if(submit.isConnected){submit.disabled=false;fail(error.message||String(error))}
+        if(submit.isConnected&&modal.open){
+          submit.disabled=false
+          fail(error.message||String(error))
+          await pollRuns()
+        }
       }
-    })
+    },batch)
+  $('assist-review').isCurrent=isCurrent
 }

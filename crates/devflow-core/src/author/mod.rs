@@ -311,6 +311,7 @@ pub(crate) fn describe_nodes(graph: &Graph) -> Value {
                     "goal":node.goal(),"requirements":node.requirements,"materials":node.materials,
                     "checks": node.checks, "acceptance": node.extra.get("acceptance"),
                     "taskNetwork":node.extra.get("taskNetwork"),
+                    "worktreeMode":node.extra.get("worktreeMode"),
                     "targetRoles": node.target_roles, "targetDirectories": node.target_directories
                 })
             })
@@ -343,7 +344,8 @@ fn describe_creation(
             json!({
                 "workflow":graph.id, "parent":graph.parent, "name":graph.name,
                 "nodeIds":ids, "nodes":describe_nodes(graph), "edges":graph.edges,
-                "platforms":graph.platforms, "roles":graph.roles, "sourcePolicy":graph.source_policy
+                "platforms":graph.platforms, "roles":graph.roles, "sourcePolicy":graph.source_policy,
+                "worktreeMode":graph.extra.get("worktreeMode")
             })
         };
         child["validation"] = validation;

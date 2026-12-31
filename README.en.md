@@ -81,6 +81,18 @@ The [English agent guide](skills/devflow/references/english.md) covers project s
 
 ## Local data
 
+Each task uses at most one execution worktree per platform and Git repository across development, handoffs, independent verification and repairs. **Git worktree policy** defaults to a separate checkout per task. The parent agent or subflow owner can select sequential sharing for test scenarios on the same workflow, platform and repository. Use a node override for work that needs to run in parallel. The policy applies to newly queued tasks. See the [agent guide](skills/devflow/references/english.md) for CLI and JSON settings.
+
+Open **Worktree storage** in the project picker to review and select worktrees or rebuildable caches. Use `git worktrees` for a CLI preview. Before each new checkout, DevFlow estimates the space required and reserves an additional 2048 MiB by default. Adjust this in the project's environment settings. On supported macOS volumes, identical files can share data blocks through copy-on-write. Clone totals show logical file sizes.
+
+**Automatically clean up accepted worktrees** is on by default in project settings. After acceptance, DevFlow checks superseded copies and rebuildable subtask caches. Queued shared tasks keep their build caches. Cleanup runs in the background when all direct dependents pass, when the workflow finishes, or when the parent accepts the integrated subflow. Periodic desktop checks also cover worktrees accepted at least 24 hours ago.
+
+Failed worktrees expire 7 days after the last failure by default. Set retention to 0–365 days per project, with 0 disabling expiry. The desktop app checks at startup and every 6 hours. Queuing a fresh retry triggers immediate cleanup of the previous workspace. Choose **Reuse workspace** or pass `--reuse-workspace` to continue from the previous attempt.
+
+DevFlow clears rebuildable caches and verifies the Git snapshot, patch, delivery record and worktree contents. It retains worktrees with later edits, local files, extra commits, active users or code links that cannot be moved. Run history shows the cleanup outcome.
+
+After cleanup, choose **Open accepted worktree** in run details or use `git restore-workspace --run <run-id>` to restore an isolated copy of the original snapshot. Reopening reuses the copy. With automatic cleanup enabled, the copy becomes eligible for inspection 24 hours after restoration.
+
 On macOS, DevFlow uses `~/Library/Application Support/DevFlow/devflow.sqlite3` by default. The sibling `CodeLinks/` directory contains links and snapshots. Use `project backup` to back up the database and save associated repositories and files separately.
 
 For an isolated development database, run the following commands in the same shell. Query it with `"$devflow" --db "$DEVFLOW_TEST_DB" workflow list`.

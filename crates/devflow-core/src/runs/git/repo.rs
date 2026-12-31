@@ -29,6 +29,38 @@ pub(super) fn git(root: &Path, args: &[&str]) -> Result<String> {
     text(bytes(root, args)?)
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn share_checkout(repository: &Path, root: &Path) -> Option<u64> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    if repository.metadata().ok()?.dev() != root.metadata().ok()?.dev() {
+        return None;
+    }
+    let files = bytes(root, &["ls-files", "-z"]).ok()?;
+    let scratch = format!(".devflow-clone-{}", Uuid::new_v4());
+    let mut total = 0;
+    for name in files.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let relative = Path::new(std::ffi::OsStr::from_bytes(name));
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let target = root.join(relative);
+        match devflow_host::share_checkout_file(
+            &repository.join(relative),
+            &target,
+            &target.with_file_name(&scratch),
+        ) {
+            Ok(size) => total += size,
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => break,
+            Err(_) => continue,
+        }
+    }
+    (total > 0).then_some(total)
+}
+
 pub(super) fn check_root(root: &Path) -> Result<()> {
     let actual = git(root, &["rev-parse", "--show-toplevel"])?;
     if devflow_host::canonicalize(actual)? != root {
@@ -176,6 +208,36 @@ pub(super) fn tree(root: &Path) -> Result<String> {
         run(&["read-tree", &staged])?;
         run(&["add", "-A", "--", "."])?;
         run(&["write-tree"])
+    })();
+    let _ = fs::remove_file(index);
+    result
+}
+
+// Compare against a fresh index so skip-worktree flags and ignore rules
+// cannot conceal local files. No untracked content is added to the repository.
+pub(super) fn matches_snapshot(root: &Path, commit: &str) -> Result<bool> {
+    let index = std::env::temp_dir().join(format!("devflow-{}.index", Uuid::new_v4()));
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
+        output(
+            command(root)?
+                .env("GIT_INDEX_FILE", &index)
+                .args(args)
+                .output()?,
+        )
+    };
+    let result = (|| {
+        run(&["read-tree", commit])?;
+        Ok(run(&["ls-files", "--others", "-z"])?.is_empty()
+            && run(&[
+                "diff",
+                "--name-only",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "-z",
+                "--",
+            ])?
+            .is_empty())
     })();
     let _ = fs::remove_file(index);
     result

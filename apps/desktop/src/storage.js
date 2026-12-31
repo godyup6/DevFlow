@@ -389,6 +389,7 @@ window.devflowOpenActivity = async () => {
       revealNode(target.node)
     }
     if (target.coordination) return showSwarm()
+    if (target.approvals) return showAssistance(target.workflow)
     if (target.run) openSwarmRun(target.run)
   } catch (error) {
     toast(error.message || tr('打开工作流失败'))

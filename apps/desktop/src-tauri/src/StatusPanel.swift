@@ -8,6 +8,7 @@ private struct Destination: Codable, Equatable {
     var node: String?
     var run: String?
     var coordination = false
+    var approvals: Bool?
 }
 
 private struct TaskRow: Decodable, Identifiable, Equatable {
@@ -20,6 +21,7 @@ private struct TaskRow: Decodable, Identifiable, Equatable {
         ["review", "permission", "resume", "decision", "conflict", "manual", "blocked",
          "failed", "rejected", "expired"].contains(stage)
     }
+    var needsApproval: Bool { stage == "permission" || stage == "resume" }
     var coordination: Bool { stage == "decision" || stage == "conflict" }
     var color: Color {
         if ["failed", "rejected", "conflict"].contains(stage) { return .red }
@@ -32,6 +34,10 @@ private struct TaskRow: Decodable, Identifiable, Equatable {
         case "permission": return "待审批"
         case "resume": return "等待恢复"
         case "assisting": return "前台协助中"
+        case "diagnosing": return "正在诊断"
+        case "retesting": return "正在补测"
+        case "recovering": return "正在恢复"
+        case "coordinating": return "等待总 Agent 恢复建议"
         case "assistance": return "等待 Agent 协助"
         case "applying": return "自动生效中"
         case "decision": return "待裁定"
@@ -63,7 +69,8 @@ private struct Flow: Decodable, Identifiable, Equatable {
     let completion: Completion?
     var destination: Destination { Destination(group: group, workflow: id) }
     func destination(for task: TaskRow) -> Destination {
-        Destination(group: group, workflow: id, node: task.node, run: task.id, coordination: task.coordination)
+        Destination(group: group, workflow: id, node: task.node, run: task.id,
+                    coordination: task.coordination, approvals: task.needsApproval ? true : nil)
     }
     var notices: [Notice] {
         if let completion {
@@ -90,6 +97,11 @@ private struct Notice: Codable, Identifiable {
     let target: Destination
     let complete: Bool
     var read = false
+
+    // Older persisted destinations only identify approvals in the event ID.
+    var isApproval: Bool {
+        target.approvals == true || id.contains("/permission/") || id.contains("/resume/")
+    }
 }
 
 private struct Journal: Codable {
@@ -103,9 +115,22 @@ private struct Journal: Codable {
         let known = active.union(history.map(\.id))
         let incoming = items.filter { !known.contains($0.id) }
         active = Set(items.map(\.id))
+        history.removeAll { $0.isApproval && !active.contains($0.id) }
         history = Array((incoming + history).sorted { $0.time > $1.time }.prefix(100))
         defer { initialized = true }
         return initialized ? incoming : []
+    }
+
+    // Reading the first banner does not re-arm alerts for the same backlog.
+    mutating func banners(for flows: [Flow]) -> [Notice] {
+        let decisions = Set(flows.flatMap(\.tasks).filter(\.needsApproval).map(\.event))
+        var alerted = Set(history.filter {
+            active.contains($0.id) && decisions.contains($0.id)
+        }.map { $0.target.workflow })
+        let incoming = merge(flows.flatMap(\.notices))
+        return incoming.filter { notice in
+            !decisions.contains(notice.id) || alerted.insert(notice.target.workflow).inserted
+        }
     }
 }
 
@@ -286,10 +311,11 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
         if !recovered && flows == snapshot.flows && journal.initialized { return }
         flows = snapshot.flows
         if !flows.contains(where: { $0.group == group }) { group = "" }
-        let notices = flows.flatMap(\.notices)
-        let removed = journal.active.subtracting(notices.map(\.id))
+        let previous = journal.active
+        let incoming = journal.banners(for: flows)
+        let removed = previous.subtracting(journal.active)
+        center?.removePendingNotificationRequests(withIdentifiers: Array(removed))
         center?.removeDeliveredNotifications(withIdentifiers: Array(removed))
-        let incoming = journal.merge(notices)
         save()
         for notice in incoming {
             let content = UNMutableNotificationContent()
@@ -345,6 +371,10 @@ private final class StatusController: NSObject, ObservableObject, UNUserNotifica
     }
 
     func open(_ target: Destination? = nil, notice: String? = nil) {
+        if let notice, target?.approvals == true, !journal.active.contains(notice) {
+            refresh()
+            return
+        }
         if let notice { markRead(notice) }
         dismissPanel()
         let data = target.flatMap { try? JSONEncoder().encode($0) }
@@ -667,6 +697,20 @@ private struct PanelContent: View {
                             }
                     }.frame(height: 5)
                 }.contentShape(Rectangle()).padding(.bottom, 9)
+            }
+            let approvals = tasks.filter(\.needsApproval)
+            if !approvals.isEmpty {
+                Divider()
+                Button {
+                    model.open(Destination(group: flow.group, workflow: flow.id, approvals: true))
+                } label: {
+                    HStack {
+                        Label(model.text("处理权限申请"), systemImage: "checklist")
+                        Spacer()
+                        Text(String(approvals.count)).monospacedDigit()
+                        Image(systemName: "chevron.right").font(.caption2)
+                    }.padding(.vertical, 9).contentShape(Rectangle())
+                }.foregroundStyle(Color.accentColor)
             }
             ForEach(tasks) { task in
                 Divider()

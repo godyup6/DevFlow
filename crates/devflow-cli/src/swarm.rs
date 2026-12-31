@@ -50,6 +50,12 @@ pub enum SwarmCommand {
         /// 最多等待指定秒数，完成、暂停或需要处理时提前返回
         #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u64).range(0..=300))]
         timeout: u64,
+        /// 由已绑定的总会话在等待时同步登记在线
+        #[arg(long)]
+        keep_online: bool,
+        /// 当前总会话支持原生子代理
+        #[arg(long, requires = "keep_online")]
+        native: bool,
     },
     /// 暂停整棵工作流树的调度，已领取任务可以提交
     Pause {
@@ -251,10 +257,30 @@ impl SwarmCommand {
             Self::Split(input) => return input.execute(store, "split"),
             Self::Amend(input) => return input.execute(store, "amend"),
             Self::Candidate(input) => return input.execute(store, "candidate"),
-            Self::Status { id, timeout } => {
+            Self::Status {
+                id,
+                timeout,
+                keep_online,
+                native,
+            } => {
                 store.select_workflow_group(&id)?;
+                let host =
+                    if keep_online {
+                        Some(SessionArgs::coordinator(None, None)?.ok_or_else(|| {
+                            Error::invalid("请从目标原会话执行，宿主身份缺失或冲突")
+                        })?)
+                    } else {
+                        None
+                    };
                 let deadline = Instant::now() + Duration::from_secs(timeout);
+                let mut renew = Instant::now();
                 loop {
+                    if let Some(host) = &host
+                        && Instant::now() >= renew
+                    {
+                        store.swarm_host_capabilities(&id, host, 90, native)?;
+                        renew = Instant::now() + Duration::from_secs(45);
+                    }
                     let report = store.swarm_status(&id)?;
                     if report["stage"] != "running" || Instant::now() >= deadline {
                         return Ok(report);

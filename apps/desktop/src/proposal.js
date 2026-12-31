@@ -6,6 +6,7 @@ let previewFrames=null
 let previousCamera=null
 const changeLabels=localizedLabels({add:'新增',remove:'删除',update:'修改'})
 const fieldNames=localizedLabels({name:'任务名',agent:'执行 Agent',solution:'实现',checks:'验收项',title:'方案名',
+  worktreeMode:'Git 工作树策略',
   goal:'任务目标',requirements:'需求说明',materials:'参考资料',
   description:'实现',note:'备注',diagram:'图示',targets:'方案目标',targetRoles:'开发对象',targetDirectories:'工程目录',taskNetwork:'隔离任务联网',skills:'技能',inheritAgent:'继承执行者',
   acceptance:'验收策略',icon:'图标',unconfigured:'待配置',base:'来源',live:'生效方案'})
@@ -13,6 +14,7 @@ const fieldNames=localizedLabels({name:'任务名',agent:'执行 Agent',solution
 function changedFields(change,graph){
   const before=change.before||{},after=change.after||{}
   const format=(key,value)=>{
+    if(key==='worktreeMode')return ({isolated:tr('按任务独立'),shared:tr('同仓串行共享')})[value]||tr('继承工作流')
     if(key==='targetRoles')return value?Object.entries(value).map(([id,role])=>targetName(id)+' '+tr(role)).join(tr('、')):tr('继承工作流')
     if(key==='taskNetwork')return ({inherit:tr('继承项目组'),allow:tr('允许联网'),deny:tr('限制联网')})[value]||tr('继承项目组')
     if(key==='targetDirectories')return value?Object.entries(value).map(([id,paths])=>targetName(id)+' '+paths.join(tr('、'))).join(tr('，')):tr('全部绑定目录')

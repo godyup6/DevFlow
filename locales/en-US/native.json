@@ -1,4 +1,5 @@
 {
+  "处理权限申请": "Review permissions",
   "待验收": "In review",
   "待审批": "Approval pending",
   "等待恢复": "Waiting to resume",
@@ -59,5 +60,9 @@
   "剪切": "Cut",
   "复制": "Copy",
   "粘贴": "Paste",
-  "全选": "Select All"
+  "全选": "Select All",
+  "正在诊断": "Diagnosing",
+  "正在恢复": "Recovering",
+  "正在补测": "Retesting",
+  "等待总 Agent 恢复建议": "Waiting for a recovery plan"
 }

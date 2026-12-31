@@ -501,6 +501,13 @@ impl Graph {
         if let Some(rule) = &self.split_rule {
             crate::categories::check_rule(rule)?;
         }
+        if std::iter::once(&self.extra)
+            .chain(self.nodes.iter().map(|n| &n.extra))
+            .filter_map(|extra| extra.get("worktreeMode"))
+            .any(|mode| !matches!(mode.as_str(), Some("isolated" | "shared")))
+        {
+            return Err(Error::invalid("worktreeMode 可选 isolated、shared"));
+        }
         if self.max_concurrency == Some(0) || self.max_per_provider == Some(0) {
             return Err(Error::invalid("并发额度需要大于零"));
         }

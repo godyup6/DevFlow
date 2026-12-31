@@ -529,6 +529,55 @@ fn upgrades_v1_without_rewriting_project() {
 }
 
 #[test]
+fn recovery_budget_is_durable_and_partial_scenarios_cannot_pass() {
+    let retry = |strategy: &str| {
+        Action::Submit(json!({"status":"failed","summary":"test interrupted",
+        "pendingScenarios":["input"],"evidence":["sample"],"recovery":{"strategy":strategy}}))
+    };
+    for (last, expected) in [("change  input", "failed"), ("change device", "claimed")] {
+        let (dir, mut db) = setup(2);
+        let run = start(&mut db, &request("a", "ios"));
+        let owner = own(&mut db, &run);
+        let first = db.task("try", &owner, retry("change input")).unwrap();
+        assert_eq!(first["status"], "claimed");
+        assert_eq!(first["recovery"]["stage"], "retesting");
+        drop(db);
+        let mut db = Store::open(&dir.path().join("test.db")).unwrap();
+        assert_eq!(
+            db.task("try", &owner, retry("change input")).unwrap(),
+            first
+        );
+        assert!(db.task("incomplete", &owner, complete()).is_err());
+        assert_eq!(
+            db.task("again", &owner, retry(last)).unwrap()["status"],
+            expected
+        );
+        if expected == "claimed" {
+            assert_eq!(
+                db.task("limit", &owner, retry("other device")).unwrap()["status"],
+                "failed"
+            );
+        }
+        assert_eq!(db.run(&run).unwrap()["repairs"], 0);
+        assert_eq!(
+            db.run_events(&run, 0)
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "failed")
+                .count(),
+            1
+        );
+    }
+    let (_dir, mut db) = setup(0);
+    let run = start(&mut db, &request("a", "ios"));
+    let owner = own(&mut db, &run);
+    assert_eq!(
+        db.task("manual", &owner, retry("change input")).unwrap()["status"],
+        "failed"
+    );
+}
+
+#[test]
 fn delivery_version_errors_handoff_and_failure_preserve_the_lease_and_history() {
     let (dir, mut db) = setup(1);
     let run = start(&mut db, &request("a", "ohos"));
@@ -1086,6 +1135,96 @@ fn swarm_fanout_and_paused_join_share_one_instance_across_restarts() {
         history["instances"][0]["workflowPlatforms"],
         json!(["ohos"])
     );
+}
+
+#[test]
+fn recovery_advice_requires_a_live_bound_coordinator_and_a_current_request() {
+    use devflow_core::{AgentSession, Mailbox, SessionIdentity, author::Edit};
+    for decision in ["resume", "stop", "cancel", "expire"] {
+        let (dir, mut db, workflow) = swarm_workflow("auto");
+        let start = db
+            .run_workflow("start", &workflow, 1, false, &[], "")
+            .unwrap();
+        let run = start["runs"][0]["run"].as_str().unwrap();
+        let owner = own(&mut db, run);
+        let main = AgentSession {
+            provider: "codex".into(),
+            session_id: "094a3d4b-4c91-41fa-9739-1c3b272cb337".into(),
+            source: "desktop".into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            log_path: None,
+            summary: None,
+        };
+        db.edit(
+            db.revision().unwrap(),
+            "bind",
+            Edit::Agent {
+                workflow: workflow.clone(),
+                session: Some(main.clone()),
+                config: None,
+            },
+            false,
+        )
+        .unwrap();
+        db.swarm_host(&workflow, &main, 90).unwrap();
+        let attempt = db
+            .task(
+                "ask",
+                &owner,
+                Action::Submit(json!({"status":"failed","summary":"device busy",
+            "evidence":["log"],"recovery":{"askMain":true}})),
+            )
+            .unwrap();
+        let message = attempt["recovery"]["requestId"].as_str().unwrap();
+        let mailbox = Mailbox {
+            workflow: workflow.clone(),
+            agent: "main".into(),
+        };
+        let actor = SessionIdentity::from(main.session_id.as_str());
+        assert!(
+            db.acknowledge("spoof", &mailbox, message, Some("try"))
+                .is_err()
+        );
+        assert!(
+            db.acknowledge_as(
+                "wrong",
+                &mailbox,
+                message,
+                Some("try"),
+                Some(&"other".into())
+            )
+            .is_err()
+        );
+        if decision == "cancel" {
+            db.cancel_run("cancel", run).unwrap();
+        } else if decision == "expire" {
+            Connection::open(dir.path().join("swarm.db")).unwrap().execute(
+                "UPDATE runs SET progress=json_set(progress,'$.recovery.deadline',0) WHERE id=?",[run]).unwrap();
+        }
+        let reply = (decision != "stop").then_some("switch simulator");
+        let result = db.acknowledge_as("resolve", &mailbox, message, reply, Some(&actor));
+        if matches!(decision, "cancel" | "expire") {
+            assert!(matches!(result, Err(Error::LostLease)));
+        } else {
+            let receipt = result.unwrap();
+            assert_eq!(receipt["resumed"], decision == "resume");
+            assert_eq!(
+                receipt,
+                db.acknowledge_as("resolve", &mailbox, message, reply, Some(&actor))
+                    .unwrap()
+            );
+            let row = db.run(run).unwrap();
+            assert_eq!(
+                row["progress"]["recovery"]["stage"],
+                if decision == "resume" {
+                    "recovering"
+                } else {
+                    "stopped"
+                }
+            );
+            assert_eq!(row["attempt"], owner.attempt);
+        }
+    }
 }
 
 #[test]
@@ -2172,6 +2311,236 @@ fn deleting_a_workflow_fences_active_runs_and_removes_only_its_history() {
             .unwrap()
             .exists([])
             .unwrap()
+    );
+}
+
+fn parallel_assistance() -> (TempDir, Store, String, &'static str) {
+    use devflow_core::{AgentSession, author::Edit};
+    let (dir, mut db, workflow, _) = scoped_workflow();
+    let thread = "094a3d4b-4c91-41fa-9739-1c3b272cb337";
+    db.edit(
+        3,
+        "main",
+        Edit::Agent {
+            workflow: workflow.clone(),
+            session: Some(AgentSession {
+                provider: "codex".into(),
+                source: "desktop".into(),
+                session_id: thread.into(),
+                cwd: dir.path().to_string_lossy().into_owned(),
+                log_path: None,
+                summary: None,
+            }),
+            config: None,
+        },
+        false,
+    )
+    .unwrap();
+    let start = db
+        .run_workflow("start", &workflow, 4, true, &[], "")
+        .unwrap();
+    let jobs = finish_scoped_run(&mut db, &start["runs"][0]);
+    let path = dir.path().join("scoped.db");
+    let sql = Connection::open(&path).unwrap();
+    for (id, job) in [
+        ("first", &jobs["next"]),
+        ("second", &jobs["additionalNext"][0]),
+    ] {
+        let run = job["run"].as_str().unwrap();
+        let owner = serde_json::from_value(db.claim(&format!("claim-{id}"), run, "Codex").unwrap())
+            .unwrap();
+        let request = serde_json::from_value(json!({
+            "operation":"browser_test","reason":"EPERM","checkpoint":"built","command":["test"]
+        }))
+        .unwrap();
+        db.request_assistance(id, run, &owner, request).unwrap();
+        // Simulate the durable wait marker from the CLI worker.
+        sql.execute("UPDATE session_requests SET payload=json_set(payload,'$.awaitingSupervisor',json('true')) WHERE id=?",[id]).unwrap();
+    }
+    (dir, db, workflow, thread)
+}
+
+#[test]
+fn foreground_recovery_enforces_the_limit_and_ends_on_explicit_stop() {
+    use devflow_core::AssistanceAction::*;
+    let (_dir, mut db, _, thread) = parallel_assistance();
+    let main = thread.into();
+    db.session_claim("first", thread, None).unwrap();
+    db.decide_assistance(
+        "first",
+        Some(&main),
+        Approve {
+            note: "test".into(),
+        },
+    )
+    .unwrap();
+    db.decide_assistance("first", Some(&main), Claim).unwrap();
+    let retry = |strategy: &str| Submit {
+        report: json!({"status":"failed","evidence":["trace"],"summary":"IME unavailable",
+        "recovery":{"strategy":strategy}}),
+    };
+    for strategy in ["focus field", "change IME"] {
+        let item = db
+            .decide_assistance("first", Some(&main), retry(strategy))
+            .unwrap();
+        assert_eq!(item["status"], "assisting");
+    }
+    assert!(
+        db.decide_assistance("first", Some(&main), retry("extra retry"))
+            .is_err()
+    );
+    let stopped = db
+        .decide_assistance(
+            "first",
+            Some(&main),
+            Submit {
+                report: json!({"status":"failed",
+        "summary":"user input needed","recoverable":false,"evidence":["trace"]}),
+            },
+        )
+        .unwrap();
+    assert_eq!(stopped["status"], "failed");
+    assert!(stopped["result"]["resumeDevelopment"].is_null());
+}
+
+#[test]
+fn desktop_batch_requires_live_user_tickets_and_commits_all_decisions_together() {
+    use devflow_core::{AssistanceAction::*, SessionIdentity};
+    let (dir, mut db, workflow, thread) = parallel_assistance();
+    let actor = SessionIdentity::from(thread);
+    let ids = ["first".to_owned(), "second".to_owned()];
+    let approve = || Approve {
+        note: "用户核对后批准".into(),
+    };
+    for id in &ids {
+        db.session_claim(id, thread, None).unwrap();
+        db.decide_assistance(
+            id,
+            Some(&actor),
+            Escalate {
+                note: "需要审批".into(),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        db.decide_assistance_batch("other", &ids, approve())
+            .is_err()
+    );
+    assert!(
+        db.decide_assistance_batch(&workflow, &["first".into(), "first".into()], approve())
+            .is_err()
+    );
+    let path = dir.path().join("scoped.db");
+    let sql = Connection::open(&path).unwrap();
+    let mut monitor = devflow_core::ActivityMonitor::open(&path).unwrap();
+    let set_expiry = |seconds: i64| {
+        sql.execute("UPDATE session_requests SET payload=json_set(payload,'$.deadline',unixepoch()+?) WHERE id='second'",[seconds]).unwrap();
+    };
+    set_expiry(-1);
+    assert!(
+        db.decide_assistance_batch(&workflow, &ids, approve())
+            .is_err()
+    );
+    assert_eq!(db.session_status("first").unwrap()["status"], "user");
+    let snapshot = monitor.poll(true).unwrap().unwrap();
+    let tasks = snapshot["flows"][0]["tasks"].as_array().unwrap();
+    assert_eq!(
+        tasks.iter().filter(|t| t["stage"] == "permission").count(),
+        1
+    );
+    set_expiry(600);
+    let receipts = db
+        .decide_assistance_batch(&workflow, &ids, approve())
+        .unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert!(
+        receipts
+            .iter()
+            .all(|r| r["status"] == "created" && r["payload"]["decision"]["source"] == "user")
+    );
+    assert!(
+        db.decide_assistance_batch(&workflow, &ids, approve())
+            .is_err()
+    );
+    db.session_claim("first", thread, None).unwrap();
+    db.session_claim("second", thread, None).unwrap();
+    db.decide_assistance("first", Some(&actor), Claim).unwrap();
+    assert!(db.decide_assistance("second", Some(&actor), Claim).is_err());
+}
+
+#[test]
+fn parallel_assistance_coalesces_wakes_without_combining_decisions() {
+    use devflow_core::{AssistanceAction::*, SessionIdentity};
+    let (dir, mut db, _, thread) = parallel_assistance();
+    let path = dir.path().join("scoped.db");
+    let sql = Connection::open(&path).unwrap();
+    let actor = SessionIdentity::from(thread);
+    assert!(db.start_delivery("first", &json!({})).unwrap());
+    assert!(!db.start_delivery("second", &json!({})).unwrap());
+    assert_eq!(
+        db.session_status("second").unwrap()["delivery"]["batched"],
+        true
+    );
+    assert_eq!(
+        db.session_inbox_for(Some(&actor))
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "permission")
+            .count(),
+        2
+    );
+    db.session_claim("first", thread, None).unwrap();
+    db.decide_assistance(
+        "first",
+        Some(&actor),
+        Approve {
+            note: "本次验证".into(),
+        },
+    )
+    .unwrap();
+    db.decide_assistance("first", Some(&actor), Claim).unwrap();
+    sql.execute(
+        "UPDATE session_requests SET updated=unixepoch()-150 WHERE id='first'",
+        [],
+    )
+    .unwrap();
+    assert!(!db.start_delivery("second", &json!({})).unwrap());
+    let mut monitor = devflow_core::ActivityMonitor::open(&path).unwrap();
+    let snapshot = monitor.poll(true).unwrap().unwrap();
+    let tasks = snapshot["flows"][0]["tasks"].as_array().unwrap();
+    assert!(tasks.iter().any(|t| t["stage"] == "assisting"));
+    assert!(tasks.iter().all(|t| t["stage"] != "permission"));
+    db.decide_assistance(
+        "first",
+        Some(&actor),
+        Submit {
+            report: json!({
+        "status":"completed","summary":"通过","evidence":["tested"]}),
+        },
+    )
+    .unwrap();
+    assert!(db.start_delivery("second", &json!({})).unwrap());
+    assert!(!db.start_delivery("second", &json!({})).unwrap());
+    let second = db.session_claim("second", thread, None).unwrap();
+    assert!(second["payload"]["decision"].is_null());
+    db.decide_assistance(
+        "second",
+        Some(&actor),
+        Escalate {
+            note: "用户裁定".into(),
+        },
+    )
+    .unwrap();
+    let snapshot = monitor.poll(true).unwrap().unwrap();
+    assert_eq!(
+        snapshot["flows"][0]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["stage"] == "permission")
+            .count(),
+        1
     );
 }
 

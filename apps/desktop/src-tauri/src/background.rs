@@ -140,6 +140,19 @@ pub fn install(app: &AppHandle) {
         };
         let activity_path = path.clone();
         thread::spawn(move || monitor(activity_path, receiver));
+        // Large worktrees must not block the status panel or lease recovery.
+        let storage_path = path.clone();
+        thread::spawn(move || {
+            loop {
+                if let Err(error) = devflow_core::clean_accepted_worktrees(&storage_path) {
+                    eprintln!("工作区回收失败 {error}");
+                }
+                if let Err(error) = devflow_core::clean_failed_worktrees(&storage_path) {
+                    eprintln!("失败工作区回收失败 {error}");
+                }
+                thread::sleep(Duration::from_secs(6 * 3600));
+            }
+        });
         // A hidden WebKit window may suspend JS timers. Recover on a separate
         // connection, independently of rendering or long-running Agent probes.
         let mut min_age = 0;

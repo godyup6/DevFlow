@@ -5,7 +5,7 @@ description: Manage DevFlow projects, workflow categories, task breakdown rules 
 
 # DevFlow
 
-<!-- DevFlow 0.36.0 -->
+<!-- DevFlow 0.38.0 -->
 
 For English requests, follow the [English guide](references/english.md). Run `devflow --lang en-US --help` for command discovery. Use the user's language for explanations and preserve protocol values and frozen check names.
 
@@ -17,14 +17,18 @@ For English requests, follow the [English guide](references/english.md). Run `de
 
 收到 `session claim --request-id` 或用户要求处理 DevFlow 队列时，优先按 [原会话领取与回执](references/session.md) 操作。逐条核对 CLI、`--db`、`--project` 和宿主提供的 `CODEX_THREAD_ID`、`CLAUDE_CODE_SESSION_ID` 或 `ANTIGRAVITY_CONVERSATION_ID`。禁止伪造或替换线程 ID。返回 `received` 后按 `kind` 分派。
 
-- `permission` 按[权限审批与前台协助](references/session.md#权限审批与前台协助)核对用户授权、审批范围、任务与工作区。前台联网核对 `networkScope` 和 `foregroundNetwork`。转交用户后原总会话可用 `permission confirm` 打开 macOS 确认框。执行中需要新权限先用 `permission extend` 追加申请，返回新 ID 后停止旧申请。批准后若转给独立验收会话，总会话到此停止。仅当前指定会话可领取，长操作用 `task assist-heartbeat` 续期，最后用 `task assist-submit` 提交实际命令和证据。
+- `permission` 按[权限审批与前台协助](references/session.md#权限审批与前台协助)处理。用 `permission list --mine` 一次核对同会话申请，逐项签收、审批。先看 `nextAction` 和 `timing`。授权允许时优先交回后台，缓存重试用 `--background`，明确授权下一进程完整联网时才用 `--network`。确需前台操作时核对指定会话与验收隔离。关键步骤前用 `task assist-heartbeat --if-due` 校验并按需续期，最后 `task assist-submit` 回传证据。需用户裁定时仅 escalate 一次，继续处理其他申请，等待桌面端重新投递。避免查系统时间和逐条播报。
 - `notice` 接收即完成签收。按 `payload.notice.event` 汇报待验收、等待处理、退回或验收通过。消息只作状态说明，任务操作需另行授权。
 - `failure` 接收即完成通知确认，向用户简报 `payload.failure` 的任务名、平台、失败阶段、原因和恢复条件。仅报告本次失败，禁止自动重试或重新领取。
 - `compose` 只读取本次编排上下文，用 `session reply` 返回 `reply` 和可选 `operations`，由用户预览确认。
-- `coordinate` 只处理该批次通知，用 `session reply` 返回 `summary` 和可选 `replies`。
+- `coordinate` 只处理该批次通知。对 `kind=recovery` 主动分析剩余场景和原因，有新策略时在 `replies` 中引用该消息 ID，提出授权范围内具体的恢复与补测步骤。按[协调回执](references/session.md#编排和-swarm-协调)用 `session reply` 回传。
 - `develop` 和 `verify` 以本次 `requestId` 作为 `task claim` 的请求 ID。取得有效租约后读取 `run context`，按下文续租、开发或独立验收并 `task submit`。
 
 重复消息先查原请求，已执行时核对实际进度。完成、取消、过期、线程或项目组不匹配时停止重复处理。后续所有调用沿用本次请求中的 CLI 路径、库和项目组。
+
+## 自主恢复
+
+开发和前台协助遇到可恢复异常时，先读 [恢复和补测](references/session.md#恢复和补测)。先诊断、改变策略、保全证据，继续其余独立场景。把漏测项补进当前任务的测试脚本。按剩余额度申请恢复后核对回执和原租约。仅在授权不足、存在用户决策或恢复耗尽时通知用户。已结束的失败通知按上方 `failure` 规则处理。
 
 ## devflow swarm it
 
@@ -94,6 +98,10 @@ fi
 为节点指定 Skill、结构化验收项、独立验收 Agent、返工上限或自动生效策略时，读取 [逐项验收与返工](references/acceptance.md)。
 
 ## 选择和领取
+
+父 Agent 或子工作流负责人创建、拆分和调整任务时，按[工作树策略](references/authoring.md#工作树策略)主动裁定每张图的 `worktreeMode`。同仓同基线的多个测试场景、回归验证和小范围修复优先用 `shared` 串行共享。需要并行修改或独立环境的职责用节点级 `isolated`。核对已有配置和执行中的任务，按用户指定的范围处理。
+
+以最新领取返回的 `workspace.bindings` 为准。交接、提交或租约失效后停止所有写入和常驻构建进程。若 Git 隔离检出提示磁盘空间不足，用 `git worktrees` 预览可回收项。清理范围和失败续作见[环境检查和原工作区恢复](references/execution.md#环境检查和原工作区恢复)。
 
 已领取 Swarm 开发任务后，需要拆分、修改直属子图或新增候选方案时，读取 [执行中自主编排](references/swarm.md#执行中自主编排)。按 `run context` 的 `planning.rule` 划分子任务，使用 `swarm split`、`swarm amend`、`swarm candidate`。父任务进入 `waiting` 后跟踪子工作流，集成时重新领取父任务。Runner 托管的执行器按收到的输出协议返回拆分请求。主图调整、删除、扩大开发范围或修改项目组配置交由总 Agent 取得用户确认。
 

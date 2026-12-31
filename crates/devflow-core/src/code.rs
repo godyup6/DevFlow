@@ -230,6 +230,42 @@ impl CodeLink {
         Ok(expected)
     }
 
+    pub(crate) fn relocate(&self, target: &Path) -> io::Result<()> {
+        Self::validate(target)?;
+        if target.file_name() != self.source.file_name()
+            || !target.symlink_metadata()?.is_file()
+            || devflow_host::canonicalize(target)? != target
+            || devflow_host::canonicalize(&self.folder)? != self.folder
+        {
+            return Err(Error::other("源文件路径无效"));
+        }
+        let current = self.path("Current");
+        let temp = self.folder.join(Uuid::new_v4().to_string());
+        let metadata = self.folder.join(Uuid::new_v4().to_string());
+        // Publish the path last. An interrupted move still pins the old tree
+        // through source.txt and can be retried with the same link ID.
+        let result = (|| {
+            fs::write(&metadata, target.as_os_str().as_encoded_bytes())?;
+            if !self.direct() {
+                let existing = fs::read_link(&current)?;
+                if (existing != self.source && existing != target)
+                    || devflow_host::canonicalize(self.folder.join("Current"))?
+                        != self.folder.join("Current")
+                {
+                    return Err(Error::other("软链接已失效，请重新关联文件"));
+                }
+                devflow_host::symlink_file(target, &temp)?;
+                fs::rename(&temp, current)?;
+            }
+            fs::rename(&metadata, self.folder.join("source.txt"))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+            let _ = fs::remove_file(metadata);
+        }
+        result
+    }
+
     fn git(&self, args: &[&str]) -> io::Result<Output> {
         devflow_host::git_command(self.source.parent().unwrap())?
             .args(args)

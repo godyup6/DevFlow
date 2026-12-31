@@ -20,6 +20,8 @@
 
 ## 2. 由你生成可交付的任务图
 
+由父 Agent 或子图负责人按[工作树策略](authoring.md#工作树策略)逐图裁定。测试场景共享同仓代码和构建环境时，在子图对象上写 `"worktreeMode":"shared"`，确需并行的节点显式写 `"worktreeMode":"isolated"`。同一共享目录按任务串行到验收结束，先后依赖仍用 `dependsOn` 表达。每项使用独立的租约、报告、证据和验收结论。
+
 根据代码和实际目标生成 [工作流 JSON](authoring.md)，保存到项目外的临时文件。从发现结果的 `workflowCategories` 选取实际组别，使用它的 `rule` 或工作流独立设置的 `splitRule` 划分任务。示例中的 `business` 替换为实际组别 ID。运行中拆分按 `run context` 的 `planning.rule` 执行。每张自主编排图 1 至 10 个任务，独立分支并行，有输入依赖才连线。共享接口先定义契约，多个分支完成后安排必要的集成验证。以可核查的功能、测试命令或产物作为每项的 `checks`，按项目要求填 `skills` 和 [证据规则](acceptance.md)。举例使用同一个 Web 工程，实际选择来自扫描结果。
 
 ```json
@@ -57,15 +59,16 @@
 
 ## 4. 持续跟踪到验收完成
 
-当你是已绑定的总 Agent，先按下节登记在线，再跟踪任务。仅查询状态时直接读取。
+已绑定且宿主提供会话身份的总 Agent 在持续协调时，使用 `swarm status --keep-online`，支持原生子代理时同步加 `--native`。CLI 等待期间自动续期，结束后按 `coordination[].hostRemainingSeconds` 继续跟踪。仅查询时省略两个开关。缺少宿主环境标识时按下节单独登记。
 
 ```sh
-"$df" --project "$group" swarm status --id "$workflow" --timeout 20 --json
+"$df" --project "$group" swarm status --id "$workflow" --keep-online --timeout 45 --json
 "$df" --project "$group" agent inbox --workflow "$workflow" --agent main --json
 "$df" --project "$group" run get --run "$run" --json
 ```
 
-- 循环跟进所有工作流的 `nodes`、`requests` 和收件箱。`running` 时继续等待或并行检查其他分支。`attention` 时立即处理需要接手、复验或决策的任务。逐个读取子图收件箱，按消息 ID 去重，处理后用 `agent ack` 确认或回复。遇到容量或目录占用时等待补位。执行器中断按 [执行与恢复](execution.md) 处理。
+- 一次查看各端 `leaseRemainingSeconds` 和 `assistance`，按剩余秒数安排等待。权限申请用 `permission list --mine` 集中查看，按[权限审批与前台协助](session.md#权限审批与前台协助)逐项处理。已交用户裁定或前台执行中的请求等待状态变化，避免重复查询日期时间、短轮询和逐条提醒。
+- 跟进所有工作流的 `nodes`、`requests` 和收件箱。`running` 时继续等待或并行检查其他分支。`attention` 时立即处理需要接手、复验或决策的任务。逐个读取子图收件箱，按消息 ID 去重，处理后用 `agent ack` 确认或回复。遇到容量或目录占用时等待补位。执行器中断按 [执行与恢复](execution.md) 处理。
 - `execution.mode=native` 时检查 `waitingFor`、提供商和额度。`nativeDelegation` 表示等待你创建子代理。由宿主实际创建子代理，先让它等候分配，再按[委派与代报](execution.md#swarm-委派与收件箱)登记实际执行者并交付 run。`nativeHost` 时核对并续期匹配的宿主。宿主失去能力时，续期去掉 `--native`，允许回退的任务可用 `agent recover` 恢复调度。仅原生策略保留排队并告知用户具体阻塞。
 - 手动队列先核对 `sourcePolicy` 和 `delegation`。依照当前分派领取，独立来源使用独立 Agent。为每个并行任务使用单独的 run 和租约，子代理接手时提供实际 CLI、数据库、项目组、运行 ID 与交付目标。原生子代理无法直接操作 CLI 时用 `--via-parent` 代领代报。对每个领取中的任务续租，按 `workspace.bindings` 分配工作区，核对关键文件与改动行。
 - `verify` 阶段由指定的独立 Agent 在新会话实际执行检查，以 `preferredAgent` 领取验收租约。验收阶段直接领取，跳过开发委派。需要宿主协助时，由独立验收者核实本轮快照与证据，再按 [逐项验收](acceptance.md) 报告。确实无法获得独立验收时，保留待验收状态并说明阻塞。自动返工读取失败原因，核对新租约和新目录。每次提交后重新读取状态。
@@ -76,7 +79,7 @@
 
 ## 在线协调与离线恢复
 
-发起会话通过环境自动绑定或携带 `--native` 时，`swarm it` 同时登记在线 90 秒。当前会话持续负责协调时，每轮跟踪前按需续期，建议每 45 秒一次。显式绑定且未登记时，在启动后立即登记。宿主没有提供环境标识时，在 `swarm host` 上补充 `--provider` 和 `--session-id`。登记需与当前绑定匹配，最长 300 秒。下例只登记在线，具备原生能力时在第一条命令加 `--native`，核对 `coordination[].native`。
+发起会话通过环境自动绑定或携带 `--native` 时，`swarm it` 同时登记在线 90 秒。使用 `--keep-online` 时 CLI 负责等待期间的续期。单独登记的会话按回执 `hostRemainingSeconds` 安排续期。显式绑定且未登记时，在启动后立即登记。宿主没有提供环境标识时，在 `swarm host` 上补充 `--provider` 和 `--session-id`。登记需与当前绑定匹配，最长 300 秒。下例只登记在线，具备原生能力时在第一条命令加 `--native`，核对 `coordination[].native`。
 
 ```sh
 "$df" --project "$group" swarm host --id "$workflow" --ttl 90 --json
@@ -86,7 +89,7 @@
 - 查看 `workflows[].coordination[]`。空 `target` 是工作流总 Agent，其他值是直属上级的运行 ID。`binding` 表示实际协调会话所属工作流，子图可沿用最近的上级绑定。`host` 表示当前会话在线接手，`running` 表示后台正在处理。先核对 `last.summary`、`last.replied` 和 `agent inbox`，避免重复答复。遇到 `last.takeover` 时用 `workflow agent get --id` 核对接管会话。
 - 在线期间，由当前会话用 `agent ack` 确认已处理的消息，需答复时加 `--reply`。完成交付后确认 `swarm_complete`。主动交还后台时用 `swarm host --id "$workflow" --ttl 0`。宿主中断后登记自动过期，待处理消息可触发后台续接。
 - `inbox` 表示等待绑定、恢复调度或人工处理。检查工作流绑定、直属上级的任务会话、暂停状态和 CLI 能力。原生子代理缺少可续接会话时，按收件地址主动拉取。`retry` 时核对 `error` 和 `waitSeconds`。修复后可用 `swarm wake --id "$workflow"` 立即重试该图，或 `agent recover` 恢复项目组调度。两条命令都可能启动 CLI。
-- 收到后台协调请求时，核对 `context.messages`、`context.status` 和 `context.unread`。返回 `{"summary":"处理结论","replies":[{"id":"本批消息 ID","text":"技术答复"}]}`。只对已解决的 `decision` 或 `conflict` 回复。需要用户裁定的事项写入摘要，保留消息。返工耗尽时给出重规划建议。收到 `subflow_complete` 核对父级集成状态，收到 `swarm_complete` 结合实际验收结果汇总交付。
+- 收到后台协调请求时，核对 `context.messages`、`context.status` 和 `context.unread`。返回 `{"summary":"处理结论","replies":[{"id":"本批消息 ID","text":"技术答复"}]}`。仅回复已解决的 `decision`、`conflict` 和 `recovery`。对 `recovery` 按[恢复和补测](session.md#恢复和补测)给出授权内的新策略，省略该回复即停止等待。在线总会话处理收件箱时用 `agent ack --reply` 提交新策略并检查 `resumed`，无需再启动任务。需要用户裁定的事项写入摘要。收到 `subflow_complete` 核对父级集成状态，收到 `swarm_complete` 结合实际验收结果汇总交付。
 
 ## 执行中自主编排
 
@@ -95,7 +98,7 @@
 **Runner 托管的 CLI Agent** 按任务提示中的协议工作。需要多项独立分工时，开发者可以直接返回以下 JSON。使用 JSONL 的适配器把它放入最终事件的 `report`。Runner 负责核对租约、创建子图和派发。父级集成任务按 `context.subflow` 交付。每项任务只拆一张子图，每次 1 至 10 项，根工作流的深度限制适用于整个树。
 
 ```json
-{"status":"split","subflow":{"nodes":[
+{"status":"split","subflow":{"worktreeMode":"isolated","nodes":[
   {"key":"api","name":"接口","solution":"实现查询接口","checks":["查询测试通过"]},
   {"key":"view","name":"列表","solution":"按约定的数据模型实现列表","checks":["列表用例通过"]},
   {"key":"finish","name":"汇总验收与交付","solution":"联调查询接口与列表，汇总两个分支的证据和剩余风险","dependsOn":["api","view"],"checks":["分页与空列表联调通过","两个分支的证据齐备"]}

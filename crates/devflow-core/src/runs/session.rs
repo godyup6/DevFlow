@@ -82,7 +82,7 @@ fn directories(row: &Value) -> impl Iterator<Item = &str> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|binding| binding["role"] == "开发")
+        .filter(|binding| binding["role"] == "开发" && row["workspaceRemoved"] != true)
         .filter_map(|binding| binding["directory"].as_str())
 }
 
@@ -143,6 +143,7 @@ impl Store {
             && row["input"]["autoAdvance"] == true
         {
             prompt.push_str(agent_text("若拆分或调整子工作流，建议用 dependsOn 将各分支末项接到同一个汇总验收任务，复用已有收尾任务。逐项提交验收证据，向父任务统一汇报结果与风险，阻塞及时上报。"));
+            prompt.push_str(agent_text("父任务或子工作流负责人按改动范围和职责选择 worktreeMode。同一基线的测试场景优先 shared 串行共享，需要独立并行修改的节点指定 isolated。"));
         }
         if row["phase"] == "verify" {
             prompt.push_str(agent_text(
@@ -246,6 +247,7 @@ impl Store {
             params![run,row["attempt"].as_str(),row["retryOf"].as_str(),input["resumeWorkspace"].as_str()],
             |r|r.get(0)).optional()?;
         let inbox = super::collaboration::run_inbox(&tx, run, &row)?;
+        let recovery = super::recovery::context(&tx, &row)?;
         let planning =
             crate::categories::run_planning(&tx, row["workflow"].as_str().ok_or(Error::Stale)?)?;
         tx.commit()?;
@@ -267,6 +269,9 @@ impl Store {
             "codeLinks":row["codeLinks"],"result":row["result"],"review":row["review"],"sessions":row["sessions"],"prompt":self.session_prompt(&row)
         });
         result["planning"] = json!(planning);
+        if recovery.is_object() {
+            result["recovery"] = recovery;
+        }
         if let Some(attempt) = row["attempt"].as_str() {
             let raw:Option<String>=self.0.query_row(
                 "SELECT CASE kind WHEN 'environment' THEN detail ELSE detail->'$.environment' END
@@ -281,6 +286,16 @@ impl Store {
             result["checkpoint"] = serde_json::from_str(&checkpoint)?;
         }
         result["failureKind"] = row["failureKind"].clone();
+        if row["status"] == "failed" {
+            result["canResumeWorkspace"] = row["canResumeWorkspace"].clone();
+        }
+        if let Some(mode) = input.get("worktreeMode") {
+            result["worktreeMode"] = mode.clone();
+        }
+        if row["workspaceRemoved"] == true {
+            result["workspaceRemoved"] = json!(true);
+            result["workspace"] = Value::Null;
+        }
         result["reportProtocol"] = super::report::protocol(&row);
         result["gitManaged"] = json!(input["gitManaged"] == true);
         result["taskDefinition"] = json!({

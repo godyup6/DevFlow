@@ -85,6 +85,27 @@ fn host_until(db: &Connection, session: &AgentSession) -> Result<i64> {
     )?)
 }
 
+pub(in crate::runs) fn can_coordinate(db: &Connection, workflow: &str) -> Result<bool> {
+    Ok(route(db, workflow, "")?.is_some())
+}
+
+pub(super) fn require_host(
+    db: &Connection,
+    workflow: &str,
+    actor: Option<&crate::SessionIdentity>,
+) -> Result<()> {
+    let dest = route(db, workflow, "")?.ok_or(Error::LostLease)?;
+    let session = &dest.session;
+    let actor = actor.ok_or(Error::LostLease)?;
+    let matches:bool=db.query_row("SELECT unixepoch() < ?1 AND coalesce((SELECT host_scope FROM session_registry
+        WHERE provider=?2 AND thread=?3 AND group_id=(SELECT group_id FROM workflows WHERE id=?4)),'local')=?5",
+        params![host_until(db,session)?,session.provider,session.session_id,workflow,actor.scope],|r|r.get(0))?;
+    if !matches || actor.provider != session.provider || actor.id != session.session_id {
+        return Err(Error::LostLease);
+    }
+    Ok(())
+}
+
 fn supports_native(db: &Connection, session: &AgentSession) -> Result<bool> {
     Ok(db.prepare_cached(
         "SELECT 1 FROM coordinator_hosts WHERE provider=? AND session=? AND expires>unixepoch() AND native=1"
@@ -169,7 +190,8 @@ pub(in crate::runs) fn wake_status(db: &Connection, workflow: &str) -> Result<Ve
             "native":native,"requestId":waiting,
             "target":target,"pending":pending,"status":status,"waitSeconds":(until-now).max(0),
             "provider":dest.as_ref().map(|r|&r.session.provider),"binding":dest.as_ref().map(|r|&r.binding),
-            "hostUntil":(online>now).then_some(online),"failures":row.get::<_,u32>(7)?,
+            "hostUntil":(online>now).then_some(online),"hostRemainingSeconds":(online-now).max(0),
+            "failures":row.get::<_,u32>(7)?,
             "error":row.get::<_,Option<String>>(4)?,"last":last.map(|s|serde_json::from_str::<Value>(&s)).transpose()?
         }));
     }
@@ -232,7 +254,8 @@ impl Store {
         }
         tx.commit()?;
         Ok(
-            json!({"workflow":workflow,"binding":dest.binding,"online":seconds>0,"expires":expires,"native":native && seconds>0}),
+            json!({"workflow":workflow,"binding":dest.binding,"online":seconds>0,"expires":expires,
+                "hostRemainingSeconds":seconds,"native":native && seconds>0}),
         )
     }
 
@@ -484,15 +507,20 @@ pub(in crate::runs) fn complete(
         return Err(Error::invalid("总 Agent 需提供 1 至 16000 字的处理摘要"));
     }
     let mut sent = vec![];
+    let mut resumed = vec![];
     for reply in replies {
         check_note(&reply.text)?;
         let message = wake
             .messages
             .iter()
             .find(|m| {
-                m["id"] == reply.id && matches!(m["kind"].as_str(), Some("decision" | "conflict"))
+                m["id"] == reply.id
+                    && matches!(
+                        m["kind"].as_str(),
+                        Some("decision" | "conflict" | "recovery")
+                    )
             })
-            .ok_or_else(|| Error::invalid("只能回复本批次的决策和冲突"))?;
+            .ok_or_else(|| Error::invalid("只能回复本批次的决策、冲突和恢复请求"))?;
         if !tx
             .prepare_cached("SELECT 1 FROM wake_queue WHERE id=? AND sequence=? AND target=?")?
             .exists(params![reply.id, message["sequence"].as_u64(), wake.target])?
@@ -503,15 +531,41 @@ pub(in crate::runs) fn complete(
             workflow: wake.workflow.clone(),
             agent: string(&message["recipient"])?.into(),
         };
-        address.confirm(tx, &reply.id, Some(&reply.text))?;
+        if message["kind"] == "recovery" {
+            if !wake.target.is_empty() {
+                return Err(Error::LostLease);
+            }
+            if crate::runs::recovery::resolve(tx, message, Some(&reply.text))? {
+                resumed.push(&reply.id);
+            }
+            address.confirm(tx, &reply.id, None)?;
+        } else {
+            address.confirm(tx, &reply.id, Some(&reply.text))?;
+        }
         sent.push(&reply.id);
+    }
+    // A summary alone closes this request without authorizing another turn.
+    for message in wake.messages.iter().filter(|m| m["kind"] == "recovery") {
+        let id = string(&message["id"])?;
+        if !sent.iter().any(|sent| sent.as_str() == id)
+            && tx
+                .prepare_cached("SELECT 1 FROM wake_queue WHERE id=? AND sequence=?")?
+                .exists(params![id, message["sequence"].as_u64()])?
+        {
+            crate::runs::recovery::resolve(tx, message, None)?;
+            Mailbox {
+                workflow: wake.workflow.clone(),
+                agent: "main".into(),
+            }
+            .confirm(tx, id, None)?;
+        }
     }
     let through = wake
         .messages
         .last()
         .and_then(|m| m["sequence"].as_i64())
         .ok_or(Error::Stale)?;
-    let result = json!({"summary":summary,"replied":sent,"through":through,
+    let result = json!({"summary":summary,"replied":sent,"resumed":resumed,"through":through,
             "messages":wake.messages.iter().map(|m|&m["id"]).collect::<Vec<_>>(),
             "takeover":replacement.is_some(),"provider":wake.session.provider,
             "sessionId":replacement.as_ref().unwrap_or(&wake.session).session_id});

@@ -20,6 +20,25 @@
 
 正式创建后回执的 `workflow` 即子工作流 ID，可用于独立编排、绑定总 Agent、运行和查询。运行前核对父任务上游与 `workflow status`。普通模式下从子图启动需要的任务，Git 子任务验收通过时应用到本地目标分支。父级集成验收前核对 `run context` 的 `subflow.tasks` 中的运行 ID、摘要、文件和改动行。子任务上下文的 `ancestors` 按从近到远排列。父级快照会包含子工作流，恢复时新增加的分支单独归档。整树归档和恢复从根工作流操作。
 
+### 工作树策略
+
+父 Agent 或子工作流负责人在创建图、生成 `subflow`、`swarm it` 或 `swarm split` 时，核对仓库、基线、文件范围、工具链和并行需要，给每一层图选择 `worktreeMode`。同仓测试矩阵、逐页验证、共用构建依赖的小修复采用 `shared`。要求同时开发、互相独立的环境或职责各自使用 `isolated`。省略图级字段默认 `isolated`。节点默认沿用本图，允许单独覆盖，`UpdateNode` 传 `"worktreeMode":"inherit"` 可恢复继承。
+
+```json
+{"worktreeMode":"shared","nodes":[
+  {"key":"list","name":"列表场景","solution":"复验列表","checks":["列表回归通过"]},
+  {"key":"detail","name":"详情场景","solution":"复验详情","checks":["详情回归通过"]},
+  {"key":"fixture","name":"独立数据准备","solution":"生成测试数据","worktreeMode":"isolated","checks":["数据校验通过"]},
+  {"key":"finish","name":"汇总验收","solution":"汇总实际证据并复核","dependsOn":["list","detail","fixture"],"checks":["全部场景通过"]}
+]}
+```
+
+已有图先用 `workflow status` 对比图级策略、节点覆盖和已入队任务。预览修改，核对 `changes`、`staleRuns` 与 `affectedResults` 后去掉 `--dry-run` 同参数提交。父任务持协调凭据时也可用 `swarm amend` 的 `UpdateNode` 修改直属子任务。新策略从后续入队起生效。
+
+```sh
+"$df" --project "$group" workflow update --id "$child" --worktree-mode shared --revision "$revision" --request-id "$id" --dry-run --json
+```
+
 ### 子工作流收尾规范
 
 建议每层子图有一个负责汇总验收与交付的末项。以用户要求和当前划分规则为准，局部编辑只处理指定范围。

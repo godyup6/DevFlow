@@ -100,140 +100,18 @@ pub enum Decision {
     Reject,
 }
 
-#[cfg(target_os = "macos")]
-fn confirm(store: &mut Store, ticket: Ticket, decision: Decision) -> Result<Value> {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
-    let actor = session::identity()?;
-    let item = store.confirmation_preview(&ticket.request_id, &actor)?;
-    let payload = &item["payload"];
-    let permission = &payload["permission"];
-    let english = devflow_core::i18n::english();
-    let tr = |zh: &'static str, en: &'static str| if english { en } else { zh };
-    let label = match decision {
-        Decision::Remember if payload["canRemember"] != true => {
-            return Err(Error::invalid("此操作不支持工作流授权，请逐次确认"));
-        }
-        Decision::Foreground | Decision::Remember
-            if payload["policy"]["scope"] == "background"
-                || payload["requiresVerifier"] == true
-                || (payload["networkDenied"] == true
-                    && permission["capabilities"]
-                        .as_array()
-                        .is_some_and(|v| v.contains(&json!("network")))) =>
-        {
-            return Err(Error::invalid("请在 DevFlow 桌面端确认申请"));
-        }
-        Decision::Network if payload["canNetwork"] != true => {
-            return Err(Error::invalid("当前申请不支持后台联网"));
-        }
-        Decision::Network => tr(
-            "允许下一个后台进程完整联网",
-            "Allow full network access for the next background process",
-        ),
-        Decision::Background => tr("按原权限重试", "Retry with existing permissions"),
-        Decision::Remember => tr(
-            "批准前台协助并记住本工作流的相同操作",
-            "Approve foreground help and remember matching actions in this workflow",
-        ),
-        Decision::Foreground if payload["canTakeover"] == true => tr(
-            "批准前台协助，允许接管剩余开发任务",
-            "Approve foreground help including takeover of remaining work",
-        ),
-        Decision::Foreground => tr("批准本次前台协助", "Approve foreground help once"),
-        Decision::Reject => tr("拒绝申请并停止任务", "Reject and stop the task"),
-    };
-    let purpose = match permission["networkScope"].as_str() {
-        Some("local") => tr("本机通信", "Local connections"),
-        Some("dependencies") => tr("依赖下载", "Dependency downloads"),
-        Some("external") => tr("外网访问", "External access"),
-        Some("upload") => tr("上传发布，仅本次", "Upload or publish once"),
-        _ => tr("未指定", "Unspecified"),
-    };
-    let executor = if payload["phase"] == "verify" {
-        payload["policy"]["verificationSession"]
-            .get("sessionId")
-            .unwrap_or(&item["threadId"])
-    } else {
-        &item["threadId"]
-    };
-    let scope = match payload["policy"]["scope"].as_str() {
-        Some("action") => tr("单项操作", "Single action"),
-        Some("background") => tr("仅后台重试", "Background retry only"),
-        Some("task") if payload["canTakeover"] == true => {
-            tr("整项开发任务", "Whole development task")
-        }
-        _ => tr("当前阶段", "Current stage"),
-    };
-    // JSON escapes line breaks in task data and preserves argument boundaries.
-    let description = [
-        format!(
-            "{} · {} · {}",
-            payload["nodeName"], payload["platform"], permission["operation"]
-        ),
-        format!("{}　{}", tr("原因", "Reason"), permission["reason"]),
-        format!(
-            "{}　{scope} · {}",
-            tr("范围", "Scope"),
-            permission["capabilities"]
-        ),
-        format!("{}　{purpose}", tr("联网用途", "Network use")),
-        format!(
-            "{}　{}",
-            tr("目录", "Folder"),
-            permission["workingDirectory"]
-        ),
-        format!("{}　{}", tr("命令", "Command"), permission["command"]),
-        format!(
-            "{}　{}",
-            tr("预期产物", "Expected artifacts"),
-            permission["expectedArtifacts"]
-        ),
-        format!("{}　{executor}", tr("执行会话", "Executor")),
-        format!("{}　{}", tr("工作流", "Workflow"), item["workflow"]),
-        format!("{}　{}", tr("申请", "Request"), item["requestId"]),
-    ]
-    .join("\n");
-    if description.chars().count() > 1500 {
-        return Err(Error::invalid("申请内容过长，请在 DevFlow 中核对"));
+// Older queued instructions still call "confirm". Never open a window or
+// turn an Agent argument into a user decision. Desktop owns that interaction.
+fn confirmation_status(store: &Store, ticket: Ticket) -> Result<Value> {
+    let mut item = store.session_get(&ticket.request_id, session::identity()?)?;
+    if item["kind"] != "permission" {
+        return Err(Error::Stale);
     }
-    // Cancellation is the default button. No CLI input can provide the click.
-    let later = tr("稍后处理", "Decide later");
-    let cancel = tr("取消", "Cancel");
-    let ok = tr("确认", "Confirm");
-    let response = MessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title(format!("DevFlow · {label}"))
-        .set_description(description)
-        .set_buttons(MessageButtons::YesNoCancelCustom(
-            later.into(),
-            cancel.into(),
-            ok.into(),
-        ))
-        .show();
-    if response != MessageDialogResult::Custom(ok.into()) {
-        let status = store.session_status(&ticket.request_id)?;
-        return Ok(
-            json!({"requestId":ticket.request_id,"status":status["status"],"confirmed":false}),
-        );
-    }
-    let note = label.to_owned();
-    let action = match decision {
-        Decision::Foreground => AssistanceAction::Approve { note },
-        Decision::Remember => AssistanceAction::ApproveWorkflow { note },
-        Decision::Network => AssistanceAction::Network { note },
-        Decision::Background => AssistanceAction::Background { note },
-        Decision::Reject => AssistanceAction::Reject { note },
-    };
-    let result = store.confirm_assistance(&item, &actor, action)?;
-    if result["status"] == "created" {
-        return session::deliver(store, &env::current_exe()?, &ticket.request_id);
-    }
-    Ok(result)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn confirm(_: &mut Store, _: Ticket, _: Decision) -> Result<Value> {
-    Err(Error::invalid("请在 DevFlow 桌面端确认申请"))
+    store.explain_assistance(&mut item)?;
+    Ok(json!({
+        "requestId":ticket.request_id, "status":item["status"], "confirmed":false,
+        "nextAction":item["nextAction"], "timing":item["timing"], "approvalSurface":"desktop"
+    }))
 }
 
 #[derive(Subcommand)]
@@ -241,9 +119,13 @@ pub enum PermissionCommand {
     /// 按当前任务租约向总 Agent 申请协助
     Request(Request),
     /// 查看当前项目组的待办
-    List,
+    List {
+        /// 仅查看本会话可处理的协助请求
+        #[arg(long)]
+        mine: bool,
+    },
     Inspect(Ticket),
-    /// 从原总会话打开系统确认框，用户确认后生效
+    /// 兼容旧调用，只返回审批状态，用户在桌面端处理
     Confirm {
         #[command(flatten)]
         ticket: Ticket,
@@ -293,9 +175,24 @@ impl PermissionCommand {
         store.expire_assistance()?;
         match self {
             Self::Request(request) => request.execute(store),
-            Self::List => Ok(json!(store.assistance_list()?)),
+            Self::List { mine: false } => Ok(json!(store.assistance_list()?)),
+            Self::List { mine: true } => {
+                let actor = session::identity()?;
+                let items = store
+                    .session_inbox_for(Some(&actor))?
+                    .into_iter()
+                    .filter(|item| item["kind"] == "permission")
+                    .map(|item| {
+                        store.session_get(
+                            item["requestId"].as_str().ok_or(Error::Stale)?,
+                            actor.clone(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(items))
+            }
             Self::Inspect(ticket) => store.assistance_detail(&ticket.request_id),
-            Self::Confirm { ticket, decision } => confirm(store, ticket, decision),
+            Self::Confirm { ticket, .. } => confirmation_status(store, ticket),
             Self::Extend { ticket, input } => ticket.decide(
                 store,
                 AssistanceAction::Extend {

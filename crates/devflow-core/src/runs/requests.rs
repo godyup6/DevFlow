@@ -435,7 +435,7 @@ impl Store {
     // reclaim a lease or race a sender whose outcome is still unknown.
     pub fn request_redelivery(&self, id: &str) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        let changed=tx.execute("UPDATE session_requests SET status='created',updated=unixepoch(),delivery='{}'
+        let changed=tx.execute("UPDATE session_requests SET status='created',updated=unixepoch(),delivery='{\"manualRedelivery\":true}'
             WHERE id=? AND ended IS NULL AND received_at IS NULL AND response_mode='skill'
             AND workflow IN (SELECT id FROM group_workflows_view WHERE body->>'$.archivedAt' IS NULL)
             AND (status IN ('queued','waiting','failed','reconcile') OR (status='sending' AND updated<unixepoch()-30)
@@ -484,6 +484,27 @@ impl Store {
         }
         if item["kind"] == "permission" && item["status"] == "created" {
             super::assistance::check_pending(&tx, &item)?;
+            // Coalesce automatic wakes only. Each ticket remains claimable
+            // through the inbox. The worker retries unsent tickets on its own.
+            if item["payload"]["awaitingSupervisor"] == true
+                && item["delivery"]["manualRedelivery"] != true
+                && tx.prepare_cached(
+                    "SELECT 1 FROM session_requests s JOIN session_requests other
+                       ON other.provider=s.provider AND other.thread=s.thread AND other.host_scope=s.host_scope
+                     JOIN group_workflows_view w ON w.id=other.workflow
+                     WHERE s.id=? AND other.id<>s.id AND other.ended IS NULL AND other.kind='permission'
+                       AND w.group_id=(SELECT group_id FROM workflows WHERE id=s.workflow)
+                       AND s.payload->>'$.deadline'>unixepoch()+600
+                       AND other.payload->>'$.deadline'>unixepoch()
+                       AND (other.status='assisting' OR (other.status IN ('sending','queued','waiting','received','approved')
+                            AND other.updated>unixepoch()-90))"
+                )?.exists([id])?
+            {
+                tx.execute("UPDATE session_requests SET delivery=json_set(delivery,'$.batched',json('true'))
+                    WHERE id=? AND delivery->>'$.batched' IS NULL", [id])?;
+                tx.commit()?;
+                return Ok(false);
+            }
         }
         if item["kind"] == "coordinate" && item["status"] == "created" {
             let wake: Wake = serde_json::from_value(item["payload"]["wake"].clone())?;
@@ -509,7 +530,7 @@ impl Store {
             return self.session_status(id);
         }
         tx.execute(
-            "UPDATE session_requests SET delivery=json_set(?1,'$.deferredAt',
+            "UPDATE session_requests SET delivery=json_set(json_patch(delivery,?1),'$.deferredAt',
               coalesce(delivery->>'$.deferredAt',unixepoch())),updated=unixepoch()
           WHERE id=?2 AND status='created' AND ended IS NULL",
             params![details.to_string(), id],

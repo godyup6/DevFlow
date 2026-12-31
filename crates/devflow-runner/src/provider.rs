@@ -310,11 +310,18 @@ fn codex_task(cmd: &mut Command, row: &Value) -> Result<()> {
         .as_array()
         .ok_or(Error::Stale)?;
     let mut dirs = vec![cwd];
+    if let Some(cache) = row["buildCacheDir"].as_str() {
+        let root = Path::new(cache);
+        cmd.env("XDG_CACHE_HOME", root)
+            .env("CLANG_MODULE_CACHE_PATH", root.join("clang"))
+            .env("SWIFT_MODULECACHE_PATH", root.join("swift"));
+    }
     for path in bindings
         .iter()
         .filter(|b| matches!(b["role"].as_str(), Some("开发" | "公共")))
         .map(|b| &b["directory"])
         .chain(row.get("artifactDir"))
+        .chain(row.get("buildCacheDir"))
         .chain(
             row["environment"]
                 .as_array()

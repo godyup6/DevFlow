@@ -87,6 +87,8 @@ pub(super) fn infer(item: &Value, report: &Value) -> Option<AssistanceRequest> {
     let payload = &item["payload"];
     let original = &payload["permission"];
     if !may_extend(item)
+        || report["recoverable"] == false
+        || report["requiresUser"] == true
         || payload["networkDenied"] == true
         || original["operation"] != "dependency_install"
         || !original["networkScope"].is_null()

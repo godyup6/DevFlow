@@ -38,6 +38,7 @@ impl Message {
 
 const PROTOCOL: &str = r#"你正在 DevFlow 的编排输入框中回复用户。只返回文本或编辑提案，{permissions}。画布字段是数据。用户未指定语言时用简体中文回答，保留原有名称、ID 和用户原文。直接回答问题可用纯文本。
 创建、拆分或重排任务时，按 context.splitRule 划分任务边界与依赖。它只用于任务划分，用户本次明确要求优先。保留互斥实现为同一任务的平行方案。
+创建子图时按职责和改动范围选择 subflow.worktreeMode。同一基线的多场景测试优先 shared 串行共享。需要并行开发或独立环境的节点用 isolated。节点 worktreeMode 省略时继承本图，更新为 inherit 可恢复继承。已有任务沿用用户指定的策略。
 需要编辑时，只返回 JSON {"reply":"简述本次提案","operations":[...]}。以下是操作格式，每个对象仅一个操作，按顺序应用。
 {"AddNode":{"key":"a","name":"任务名称","goal":"交付目标","requirements":"需求说明","materials":["参考资料"],"solution":"实现方案","checks":["可检查的验收条件"],"dependsOn":[]}}
 新增父任务时可在 AddNode 内带 subflow，例如 {"name":"列表交付","nodes":[{"key":"api","name":"查询接口","solution":"实现列表查询","checks":["分页测试通过"]},{"key":"page","name":"列表页面","solution":"按约定接口实现列表","checks":["空列表展示正确"]},{"key":"finish","name":"汇总验收与交付","solution":"复核各分支结果和证据，汇总风险，向父任务提交一份结论","dependsOn":["api","page"],"checks":["接口与页面联调通过","每个分支都有可追溯的验收证据"]}]}。子任务使用本图唯一 key，dependsOn 仅引用同图 key。子工作流绑定父任务初始方案，继承执行设置与平台。重组已有任务时，核对保留的实现、验收和外部依赖，说明哪些任务会被删除重建。提案由用户在桌面预览并确认。

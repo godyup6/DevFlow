@@ -45,7 +45,7 @@
 - Swarm 下启动整图会为所选开发端的所有就绪节点创建运行。手动模式仅执行当前批次。半自动和自动模式在验收后调度新解锁的直接下游。汇合节点等所有相关上游通过才入队。指定单项用 `run start --scope single`。并行分支使用独立会话，自动调度可选 `--session-policy smart` 或 `new`。
 - 核对启动回执的 `instanceId`，用 `workflow instances` 查看每次执行的来源、版本、额度和任务状态。按 `runs[].run` 逐项查询上下文。重试沿用当前调度实例。半自动和自动 Swarm 整图运行会递归启动已配置的同类子图。父任务状态为 `waiting` 时查 `waitingForSubflow` 和回执中的 `children`。子图全部验收通过后，系统将原父任务重新入队。普通或手动子图按其工作流 ID 单独启动。运行中拆分和调整见 [执行中自主编排](swarm.md#执行中自主编排)。
 - 同一工作流的并发计数覆盖所有执行实例。已领取且租约有效的运行占用名额，提交到待验收时释放。CLI 队列的 `waitingFor` 为 `capacity` 或 `workspace` 时等待自动补位。手动领取返回 `capacity` 时等待空位后重试原运行。进程异常退出后通过 `agent recover` 恢复待分配任务。
-- Swarm 同批同仓任务入队时冻结基线，`run context` 中的 `gitBases` 可用于核对。领取后只在 `workspace.bindings` 返回的独立工作区内开发。子任务验收结果按父方案、平台和仓库累积，后续节点从最新已验收的集成提交开始。各层的任务仍需分别启动并验收。
+- Swarm 同批同仓任务入队时记录 `gitBases`。共享任务首次领取时刷新集成基线，核对 `workspace.repositories[].base`，只在当前 `workspace.bindings` 返回的工作区内开发。子任务验收结果按父方案、平台和仓库累积。各层的任务仍需分别启动并验收。
 
 ## 代理来源策略
 
@@ -102,7 +102,7 @@
 - 收件箱默认返回未确认消息。按 `messages[].id` 去重，处理完再确认，单纯确认省略 `--reply`。确认和回复一次提交，重试沿用原请求 ID。需要跟踪新消息时，循环读取并将返回的 `after` 传给下一次 `--after`，`hasMore` 为真时立即翻页。`--timeout` 按秒等待，最长 3600 秒。离线恢复先从未读开始，历史记录用 `--all`。每次核对 `expired`。任务上下文只附带最多 20 条未读消息。
 - 收件箱跟随工作流，重新绑定会话后用原工作流 ID 读取。上级任务失效后新汇报发给总 Agent。代报上级失效时由总 Agent 重新委派。转派时核对最新 `delegation.id`，在委派命令加 `--replace "$delegationId"`，可同时加 `--summary "$summary" --next "$next"`。执行中的手动或监听任务先由当前持有人用 `task handoff` 交接。阻塞任务先处理阻塞并解除。旧租约失效后停止提交。独立验收按节点验收策略执行，返工回到开发委派。
 
-后台按工作流和收件人合并消息，每批最多 32 条。决策、冲突、阻塞、连续验收失败、技术中断、需要接手的子图和整树完成会触发协调。已自动接续父级集成时，子图完成通知留在收件箱。协调回执与人工确认分别记录，完整记录可查触发运行的 `coordinated` 事件。在线登记、重试和接管操作见[在线协调与离线恢复](swarm.md#在线协调与离线恢复)。
+后台按工作流和收件人合并消息，每批最多 32 条。决策、冲突、[恢复和补测](session.md#恢复和补测)、阻塞、连续验收失败、技术中断、需要接手的子图和整树完成会触发协调。已自动接续父级集成时，子图完成通知留在收件箱。协调回执与人工确认分别记录，完整记录可查触发运行的 `coordinated` 事件。在线登记、重试和接管操作见[在线协调与离线恢复](swarm.md#在线协调与离线恢复)。
 
 自定义协调 CLI 需要配置 `resumeArgs`，环境变量 `DEVFLOW_PHASE=coordinate`。JSON 输入包含 `protocol`、`context`、`sessionId` 和 `takeover`。输出报告需带 `sessionId`、`summary` 及可选的 `replies`。使用 JSONL 时在 `type=result` 事件携带 `sessionId` 和 `report`。仅当原会话确实失效时返回 `{"type":"error","code":"session_not_found"}`。随后收到 `takeover=true` 时创建会话并返回新的可续接 ID。认证、网络及超时问题应按实际原因报错。
 
@@ -162,10 +162,20 @@
 
 ## 环境检查和原工作区恢复
 
+- 同一节点在同平台每个 Git 仓库最多使用一棵执行工作树。交接、独立验收、试集成复验和返工沿用目录，各自重新领取。进入下一阶段前关停旧进程，等待新租约并重新读取 `workspace.bindings`。验收使用独立会话和本次快照。
+- `worktreeMode=shared` 时，同一工作流、平台、仓库的共享节点依次领取。沿用最新集成基线和构建缓存，每项只报告自己新增的差异与证据。旧任务路径可能已交给下一项，按 `run context` 和归档查看。遇到 `workspaceError` 时核对快照、未跟踪文件、暂存区与额外提交，保护未归档修改，处理后用原请求 ID 重试领取。
+
+- 创建 Git 工作树前按检出大小检查磁盘，`minFreeMb` 为检出后预留的空间，隔离工作树默认 2048 MiB。空间不足时用 `"$df" --project "$project" git worktrees` 只读预览。省略 `--project` 可查看全部项目组。
+- 核对 `items[].status`、`action`、`paths`、`bytes` 与 `reason`。用户授权手动清理后，用 `git worktrees --apply "$token"` 提交所选项的预览 token，可重复指定。目录变化后重新预览。失败任务的手动清理仅处理已识别的构建缓存。
+- 项目组 `autoCleanWorktrees` 默认开启。直接下游全部验收、工作流完成或父任务集成通过后会触发后台清理。桌面端启动时和每 6 小时也会检查验收满 24 小时的工作区。根据 `workspace_removed`、`workspace_retained` 的 `reason` 和 `protection` 核对处理结果。
+- 查看已回收的历史源码时，使用 `"$df" git restore-workspace --run "$run"`，按返回的 `roots` 读取独立副本。重复调用复用现有副本，自动清理开启时重建满 24 小时后可回收。实际开发和验收仍使用当前租约返回的工作目录。
+- 项目组 `failedWorktreeRetentionDays` 为 0 到 365 的整数，默认 7 天，从最后一次失败起算，0 关闭到期回收。
+- 失败任务全新重试成功入队后立即尝试回收旧工作区，保留天数为 0 时也生效。先清理可重建缓存，再移除干净的工作树。运行记录中的 `workspace_removed`、`workspace_retained` 分别记录已回收的目录和保留原因。对仍在使用、关联关键代码、含本地修改或 Git 校验失败的工作区遵循保护规则。恢复开发时以当前领取回执的路径为准。
+
 - 用 `project get` 核对完整绑定。通过 `project update --input` 更新 `bindings` 时提交完整数组。每个工程可配置 `preparation` 准备说明、`requiredTools` 可执行文件名数组、`minFreeMb` 最低剩余 MiB、`dependencyPaths` 工程相对路径数组。Agent 核对实际命令和权限，按工程规范恢复依赖、构建及验收。
 - 在 Git 工程配置仓库相对路径 `lockFile` 和 `toolchain` 版本标识。隔离 CLI 收到 `environment[].cacheDir` 时用项目包管理器的缓存选项复用该目录。工具路径、文件信息、工具链版本和锁文件内容参与隔离。遇到 `cacheWarning` 时用本次临时缓存。每个工作区独立安装依赖。
 - `node update` 的 `taskNetwork` 支持 `inherit`、`allow`、`deny`。只适用于 Codex CLI 隔离任务。原会话遵循宿主权限。仅在用户授权后调整联网设置。
-- `failureKind=environment` 表示环境阻塞，运行已结束。先看 `next`，修正环境。用户要求续作且 `canResumeWorkspace=true` 时用 `run retry --run "$run" --reuse-workspace --request-id "$retryId"`，核对新运行和租约、隔离目录、已有改动及依赖。普通 `run retry` 创建新工作区。旧进程占用、基线变化及方案变化时先核对原因再决定下一步。
+- `failureKind=environment` 表示环境阻塞，运行已结束。先看 `next`，修正环境。用户要求续作且 `canResumeWorkspace=true` 时用 `run retry --run "$run" --reuse-workspace --request-id "$retryId"`，核对新运行和租约、隔离目录、已有改动及依赖。普通 `run retry` 按新基线启动，优先使用可安全切换的现有目录。旧进程占用、基线变化及方案变化时先核对原因再决定下一步。
 
 ## 执行中断与日志
 
@@ -260,11 +270,11 @@
 
 ## 权限协助申请
 
-在工作流设置中绑定桌面总 Agent。子工作流可沿用上级绑定。默认由总 Agent 审批当前阶段协助，成功回传证据后自动续作。审批人可改为用户或关闭协助。用户明确授权后可用 `workflow update --id "$workflow" --revision "$revision" --request-id "$id" --assistance '{"reviewer":"main","scope":"stage","autoResume":true,"remember":false,"allowNetwork":false,"foregroundNetwork":[]}'` 设置完整策略。可用范围为 `background`、`action`、`stage`、`task`，审批人为 `main`、`user`、`off`。`remember` 限同一租约。用户在审批时可额外选择工作流记忆，成功提交后匹配原会话、宿主、策略、平台、开发阶段、原目录、操作、参数、能力、联网用途和预期产物。独立验收和上传发布逐次处理。单次后台联网需用户在桌面批准或显式开启 `allowNetwork`，节点禁网优先。
+在工作流设置中绑定桌面总 Agent。子工作流可沿用上级绑定。默认由总 Agent 审批当前阶段协助，成功回传证据后自动续作。审批人可改为用户或关闭协助。用户明确授权后可用 `workflow update --id "$workflow" --revision "$revision" --request-id "$id" --assistance '{"reviewer":"main","scope":"stage","autoResume":true,"remember":false,"allowNetwork":false,"allowDeviceTests":false,"backgroundNetwork":[],"foregroundNetwork":[]}'` 设置完整策略。可用范围为 `background`、`action`、`stage`、`task`，审批人为 `main`、`user`、`off`。`remember` 限同一租约。用户在审批时可额外选择工作流记忆，成功提交后匹配原会话、宿主、策略、平台、开发阶段、原目录、操作、参数、能力、联网用途和预期产物。独立验收和上传发布逐次处理。节点禁网优先。单次后台联网授权覆盖下一个完整隔离 Codex 进程，包含外网访问。仅用户明确授权后才可在策略中设置 `"backgroundNetwork":["local","dependencies"]`，按需保留实际授权的用途。`allowNetwork` 用于外网和未分类申请。前台用途单独配置。用户明确授权后可单独开启 `allowDeviceTests`，允许总 Agent 审批设备测试所需的前台本机通信。`canConfirmNetwork` 仅表示用户可直接裁定当次完整联网，`mainCanNetwork` 表示策略允许总 Agent 核准。
 
 在策略中可加 `"verificationSession":{"provider":"codex","source":"desktop","sessionId":"原会话 ID","cwd":"/原会话工作目录"}` 指定独立验收协助会话。核对其未参与开发且与总会话和后台执行者不同。受管 CLI 的验收协助遇到会话冲突时，桌面用户可为本次申请另选独立会话。
 
-托管的 CLI Agent 遇到真实权限阻塞后先停止临时进程，保留工作区，按 Runner 提示返回以下结构。根据实际情况填写，省略目录时选取第一个开发或公共目录。申请不包含凭据、私钥、登录配置或完整环境变量。
+托管的 CLI Agent 遇到真实权限阻塞后先停止临时进程，保留工作区，按 Runner 提示返回以下结构。根据实际情况填写，省略目录时选取第一个开发或公共目录。申请只列当前受阻的能力。先单独处理缓存、构建或依赖下载，再按实际需要申请设备或图形界面访问。申请不包含凭据、私钥、登录配置或完整环境变量。
 
 ```json
 {
@@ -281,6 +291,7 @@
 }
 ```
 
+- 设备测试用 `operation=device_test` 和 `device_access`，需要本机通信时附上 `network` 和 `networkScope=local`。将依赖下载、编译等可独立完成的步骤另行申请。
 - 联网时填写 `"capabilities":["network"]` 和 `networkScope`。本机端口或回环通信用 `local`，恢复依赖用 `dependencies` 和 `operation=dependency_install`，访问外网用 `external`，上传发布用 `upload`。仅前三项可由用户配置到 `foregroundNetwork`。下载受阻时提供实际可用于下载的参数数组，核对离线选项。保留真实的错误证据、目录和检查点。
 - 申请和回执可引用本次任务已登记的依赖缓存目录。遇到 `assistanceCorrection` 时只补正申请，禁止重复执行命令，无法补正则报告原因。支持原生续接且身份已核实的会话最多补正两次。
 - 托管任务由 Runner 保存检查点、保持租约和工作区、通知绑定会话。初始等待 30 分钟，前台领取后可用心跳续期。收到 `assistanceResults` 后核对实际修改、证据及剩余步骤，最后按原任务协议提交。单个任务进程组最多协助八轮。缺少绑定、被拒绝、超时或前台失败时核对 `run context` 的 `checkpoint` 和运行记录。

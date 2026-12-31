@@ -31,15 +31,18 @@ struct Slot {
     done: bool,
 }
 
-fn catalog(tx: &Transaction) -> Result<BTreeMap<String, Flow>> {
-    let mut result = BTreeMap::new();
+pub(super) fn active_projects(
+    db: &Connection,
+    workflow: Option<&str>,
+) -> Result<BTreeMap<String, Project>> {
     let mut projects = BTreeMap::new();
-    let mut query = tx.prepare(
+    let mut query = db.prepare(
         "SELECT g.id, g.metadata->>'$.project', json_remove(w.body,'$.snapshots','$.history')
          FROM workflows w JOIN project_groups g ON g.id=w.group_id
-         WHERE g.archived_at IS NULL AND w.body->>'$.archivedAt' IS NULL",
+         WHERE g.archived_at IS NULL AND w.body->>'$.archivedAt' IS NULL
+           AND (?1 IS NULL OR g.id=(SELECT group_id FROM workflows WHERE id=?1))",
     )?;
-    let mut rows = query.query([])?;
+    let mut rows = query.query([workflow])?;
     while let Some(row) = rows.next()? {
         let group: String = row.get(0)?;
         let project = projects.entry(group.clone()).or_insert(Project {
@@ -54,7 +57,12 @@ fn catalog(tx: &Transaction) -> Result<BTreeMap<String, Flow>> {
             .flows
             .push(serde_json::from_str::<Workflow>(&row.get::<_, String>(2)?)?);
     }
-    for project in projects.values() {
+    Ok(projects)
+}
+
+fn catalog(tx: &Transaction) -> Result<BTreeMap<String, Flow>> {
+    let mut result = BTreeMap::new();
+    for project in active_projects(tx, None)?.values() {
         for flow in &project.flows {
             let graph = &flow.draft;
             let participants = project.participants(graph)?;
@@ -105,8 +113,10 @@ const LATEST: &str = "
       r.input->>'$.context.waitingForSubflow' IS NOT NULL AS waiting,
       r.auto_submit IS NOT NULL AS automatic, r.progress->>'$.percent' AS percent,
       substr(r.progress->>'$.summary',1,120) AS summary, r.agent,
+      r.progress->>'$.recovery.stage' AS recovery_stage,r.progress->>'$.recovery.requestId' AS recovery_request,
       p.workflow IS NOT NULL AS paused, s.id AS ticket, s.status AS permission,
-      s.updated AS permission_time, m.id AS message, m.created_at AS message_time,
+      s.updated AS permission_time, s.payload->>'$.deadline' AS deadline,
+      m.id AS message, m.created_at AS message_time,
       m.body->>'$.kind' AS message_kind, e.sequence, coalesce(e.created_at,r.created_at) AS stamp,
       (SELECT CASE kind WHEN 'queued' THEN detail->>'$.execution.mode'
               WHEN 'dispatch' THEN detail->>'$.mode' END
@@ -115,6 +125,9 @@ const LATEST: &str = "
     FROM latest JOIN runs r ON r.rowid=latest.last
     LEFT JOIN workflow_pauses p ON p.workflow=r.workflow
     LEFT JOIN session_requests s ON s.run=r.id AND s.kind='permission' AND s.ended IS NULL
+      AND r.status='claimed' AND r.lease_until>unixepoch() AND s.payload->>'$.deadline'>unixepoch()
+      AND s.payload->>'$.owner.attempt'=r.attempt AND s.payload->>'$.owner.generation'=r.generation
+      AND NOT EXISTS(SELECT 1 FROM invalid_proxy_leases WHERE run=r.id)
     LEFT JOIN agent_messages m ON m.sequence=(
       SELECT max(sequence) FROM agent_messages WHERE workflow=r.workflow AND run=r.id
         AND recipient='main' AND acknowledged_at IS NULL AND body->>'$.kind' IN ('decision','conflict'))
@@ -126,8 +139,21 @@ const LATEST: &str = "
     ORDER BY r.rowid DESC";
 
 fn stage(row: &rusqlite::Row<'_>, status: &str, expired: bool) -> rusqlite::Result<&'static str> {
+    let recovery = match row.get::<_, Option<String>>("recovery_stage")?.as_deref() {
+        Some("diagnosing") => Some("diagnosing"),
+        Some("retesting") => Some("retesting"),
+        Some("recovering") => Some("recovering"),
+        Some("coordinating") => Some("coordinating"),
+        _ => None,
+    };
     if let Some(permission) = row.get::<_, Option<String>>("permission")? {
         return Ok(match permission.as_str() {
+            "assisting"
+                if row.get::<_, Option<String>>("recovery_request")?
+                    == row.get::<_, Option<String>>("ticket")? =>
+            {
+                recovery.unwrap_or("assisting")
+            }
             "user" => "permission",
             "paused" => "resume",
             "assisting" => "assisting",
@@ -154,6 +180,7 @@ fn stage(row: &rusqlite::Row<'_>, status: &str, expired: bool) -> rusqlite::Resu
         "queued" if row.get::<_, Option<String>>("route")?.as_deref() == Some("manual") => "manual",
         "queued" => "queued",
         _ if expired => "expired",
+        "claimed" if recovery.is_some() => recovery.unwrap(),
         _ => match row.get::<_, String>("phase")?.as_str() {
             "repair" => "repair",
             "verify" => "verify",
@@ -166,6 +193,7 @@ impl ActivityMonitor {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch(crate::storage::LEASE_VIEWS)?;
         Ok(Self {
             db,
             version: None,
@@ -219,7 +247,8 @@ impl ActivityMonitor {
             }
             slot.done = false;
             let lease: Option<i64> = row.get("lease_until")?;
-            if let Some(time) = lease.filter(|t| *t > now) {
+            let deadline: Option<i64> = row.get("deadline")?;
+            for time in [lease, deadline].into_iter().flatten().filter(|t| *t > now) {
                 next_expiry = Some(next_expiry.map_or(time, |previous: i64| previous.min(time)));
             }
             let stage = stage(row, &status, lease.is_some_and(|t| t <= now))?;

@@ -13,12 +13,16 @@ mod dispatch;
 mod environment;
 pub use dispatch::{Execution, Transfer, agent_key};
 mod git;
-pub use git::Rollback;
+pub use git::{
+    Rollback, clean_accepted_worktrees, clean_after_acceptance, clean_failed_worktrees,
+    worktree_storage,
+};
 mod input;
 mod launch;
 pub use launch::SwarmLaunch;
 mod links;
 mod listener;
+mod recovery;
 mod registry;
 mod report;
 mod requests;
@@ -104,6 +108,7 @@ fn platform_busy(db: &Connection, workflow: &str, platform: &Platform) -> Result
 }
 
 fn prepare_input(tx: &Transaction, input: &mut Value, target: &Target) -> Result<()> {
+    input.as_object_mut().unwrap().remove("worktreeMode");
     input.as_object_mut().unwrap().remove("gitManaged");
     input.as_object_mut().unwrap().remove("gitBases");
     if input["context"]["waitingForSubflow"].is_string() {
@@ -111,6 +116,16 @@ fn prepare_input(tx: &Transaction, input: &mut Value, target: &Target) -> Result
     }
     if git::managed(input) {
         input["gitManaged"] = json!(true);
+        // Execution policy is frozen on enqueue. Changing how future tasks
+        // share disk must not invalidate a running task's development context.
+        let mode: String = tx.query_row(
+            "SELECT coalesce(n.value->>'$.worktreeMode', w.body->>'$.worktreeMode','isolated')
+             FROM workflows w, json_each(w.body,'$.nodes') n
+             WHERE w.id=? AND n.value->>'$.id'=?",
+            params![input["workflow"].as_str(), target.node],
+            |row| row.get(0),
+        )?;
+        input["worktreeMode"] = json!(mode);
     }
     if (input["gitManaged"] == true || input["context"]["subflow"].is_object())
         && let Some(bases) = git::freeze(tx, input, target.platform.name())?
@@ -129,6 +144,13 @@ fn enqueue(
     let id = Uuid::new_v4().to_string();
     let mut input = input.clone();
     prepare_input(tx, &mut input, target)?;
+    // Older frozen contexts only include workflowMode when acceptance is configured.
+    let mode: u8 = tx.query_row(
+        "SELECT coalesce(body->>'$.mode',0) FROM workflows WHERE id=?",
+        [input["workflow"].as_str()],
+        |r| r.get(0),
+    )?;
+    input["autoRecovery"] = json!(mode == 2 || (mode == 1 && input["instanceId"].is_string()));
     let workflow = input["workflow"].as_str().unwrap();
     if occupied(tx, workflow, target)? {
         return Err(Error::Occupied);
@@ -321,10 +343,12 @@ fn runs(
         (SELECT json_object('requestId',id,'status',status,'provider',provider,'warning',CASE WHEN received_at IS NULL THEN delivery->>'$.warning' END,'error',CASE WHEN received_at IS NULL THEN delivery->>'$.error' END)
          FROM session_requests WHERE run=runs.id AND kind='failure'),
         (SELECT min(sequence) FROM run_events WHERE run=runs.id),
-        (status='failed' AND phase='develop' AND attempt IS NOT NULL
-          AND EXISTS(SELECT 1 FROM run_events e WHERE e.run=runs.id AND e.kind='workspace'
-             AND e.attempt=runs.attempt)
-          ),
+        CASE WHEN status='failed' AND phase='develop' AND attempt IS NOT NULL
+          AND NOT EXISTS(SELECT 1 FROM run_events e WHERE e.run=runs.id AND e.kind='retried')
+          THEN (SELECT json_group_array(j.value->>'$.root') FROM run_events e,
+                  json_each(e.detail,'$.repositories') j
+                WHERE e.run=runs.id AND e.kind='workspace' AND e.attempt=runs.attempt)
+        END,
         (SELECT json_object('requestId',id,'status',status,'provider',provider,'warning',CASE WHEN received_at IS NULL THEN delivery->>'$.warning' END,'error',CASE WHEN received_at IS NULL THEN delivery->>'$.error' END,'event',payload->>'$.notice.event')
          FROM session_requests WHERE run=runs.id AND kind='notice'
            AND (runs.status<>'review' OR (payload->>'$.notice.generation'=runs.generation
@@ -338,9 +362,18 @@ fn runs(
           'lastHeartbeat',payload->>'$.lastHeartbeat','networkDenied',payload->'$.networkDenied',
           'error',CASE WHEN received_at IS NULL THEN delivery->>'$.error' END,
           'warning',CASE WHEN received_at IS NULL THEN delivery->>'$.warning' END,
-          'result',json(result),'canNetwork',payload->'$.canNetwork')
+          'result',json(result),'canNetwork',payload->'$.canNetwork',
+          'canConfirmNetwork',payload->'$.canConfirmNetwork','canRetryCache',payload->'$.canRetryCache',
+          'mainCanNetwork',payload->'$.mainCanNetwork')
          FROM session_requests WHERE run=runs.id AND kind='permission' AND ended IS NULL LIMIT 1),
-        status='review' AND auto_submit IS NOT NULL
+        status='review' AND auto_submit IS NOT NULL,
+        status='failed' AND EXISTS(SELECT 1 FROM run_events e WHERE e.run=runs.id
+            AND e.kind='workspace_removed' AND e.attempt=runs.attempt),
+        CASE WHEN input->>'$.gitManaged'=1 THEN coalesce(input->>'$.worktreeMode','isolated') END,
+        CASE WHEN ?1 IS NOT NULL AND status IN ('failed','accepted','rejected','cancelled','stale')
+          THEN EXISTS(SELECT 1 FROM run_events other, json_each(other.detail,'$.repositories') j
+            WHERE other.kind='workspace' AND other.run<>runs.id AND j.value->>'$.reusedFrom'=runs.id)
+          ELSE 0 END
         FROM routed_runs runs WHERE (?1 IS NULL OR id=?1) AND (?2 IS NULL OR workflow=?2) AND (?3 OR {ACTIVE})
         AND ((?1 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM group_scope)) OR workflow IN (SELECT id FROM group_workflows_view))
         AND (?4 IS NULL OR id IN (SELECT run FROM run_events WHERE sequence>?4))
@@ -376,6 +409,9 @@ fn runs(
             summary["assistance"] = serde_json::from_str(&raw)?;
         }
         summary["phase"] = json!(row.get::<_, String>(32)?);
+        if let Some(mode) = row.get::<_, Option<String>>(48)? {
+            summary["worktreeMode"] = json!(mode);
+        }
         if row.get::<_, bool>(46)? {
             summary["autoPending"] = json!(true);
         }
@@ -391,7 +427,23 @@ fn runs(
                 "development"
             };
             summary["failureKind"] = json!(kind);
-            summary["canResumeWorkspace"] = json!(row.get::<_, bool>(43)?);
+            let removed = row.get::<_, bool>(47)?;
+            if removed {
+                summary["workspaceRemoved"] = json!(true);
+            }
+            // A process can stop between Git removal and recording the event.
+            // Every repository must still exist for a multi-repository retry.
+            let roots = optional_json(row.get(43)?)?;
+            let available = !removed
+                && roots.as_array().is_some_and(|paths| {
+                    !paths.is_empty()
+                        && paths.iter().all(|path| {
+                            path.as_str().is_some_and(|root| {
+                                std::path::Path::new(root).join(".git").is_file()
+                            })
+                        })
+                });
+            summary["canResumeWorkspace"] = json!(available);
         }
         summary["startSequence"] = json!(row.get::<_, Option<u64>>(42)?);
         if let Some(raw) = row.get::<_, Option<String>>(41)? {
@@ -454,10 +506,39 @@ fn runs(
             summary["projectRevision"] = json!(row.get::<_, u64>(20)?);
             summary["review"] = optional_json(row.get(21)?)?;
             summary["codeLinks"] = optional_json(row.get(27)?)?;
+            if summary["status"] == "accepted"
+                && let Some(path) = db.path()
+            {
+                let folder = std::path::Path::new(path).with_file_name("CodeLinks");
+                for detail in summary["codeLinks"].as_array_mut().into_iter().flatten() {
+                    if let Some(link) = detail["id"]
+                        .as_str()
+                        .and_then(|id| crate::code::CodeLink::load(&folder, id).ok())
+                    {
+                        detail["source"] = json!(link.source());
+                        detail["current"] = link.reference()["current"].clone();
+                    }
+                }
+            }
             summary["sessions"] = optional_json(row.get(29)?)?;
             if let Some(workspace) = row.get::<_, Option<String>>(31)? {
                 summary["workspace"] = serde_json::from_str(&workspace)?;
-                if summary["execution"]["mode"] == "cli"
+                // Older manual sweeps did not write removal events. Keep the
+                // historical archive but never advertise a missing lease path.
+                let removed = summary["status"] == "accepted"
+                    && summary["workspace"]["repositories"]
+                        .as_array()
+                        .is_some_and(|repos| {
+                            repos.iter().any(|repo| {
+                                repo["root"].as_str().is_some_and(|root| {
+                                    matches!(std::path::Path::new(root).try_exists(), Ok(false))
+                                })
+                            })
+                        });
+                if removed || row.get::<_, bool>(49)? {
+                    summary["workspaceRemoved"] = json!(true);
+                    summary["canResumeWorkspace"] = json!(false);
+                } else if summary["execution"]["mode"] == "cli"
                     && summary["workspace"]["attempt"] == summary["attempt"]
                     && let Some(binding) = summary["workspace"]["bindings"]
                         .as_array()
@@ -860,6 +941,9 @@ fn claim(tx: &Transaction, run: &str, agent: &str, provider: &str) -> Result<Val
         return Err(Error::invalid("请填写领取者名称"));
     }
     let row = run_by_id(tx, run)?;
+    if resources::shared_busy(tx, &row)? {
+        return Err(Error::Occupied);
+    }
     acceptance::require_reviewer(&row, agent)?;
     let native = row["phase"] != "verify" && row["delegation"]["source"] == "native";
     swarm::check_source(&row, native)?;
@@ -942,7 +1026,7 @@ fn task(tx: &Transaction, owner: &Ownership, action: Action) -> Result<Value> {
             session.record(tx, &run)?;
             "claimed"
         }
-        Action::Progress(detail) => {
+        Action::Progress(mut detail) => {
             if detail["summary"]
                 .as_str()
                 .is_none_or(|s| s.trim().is_empty())
@@ -955,8 +1039,14 @@ fn task(tx: &Transaction, owner: &Ownership, action: Action) -> Result<Value> {
             {
                 return Err(Error::invalid("进度须在 0 到 100 之间"));
             }
+            // Recovery is controlled by the lease state machine, never by a progress message.
+            detail
+                .as_object_mut()
+                .ok_or(Error::Stale)?
+                .remove("recovery");
             tx.execute(
-                "UPDATE runs SET progress=? WHERE id=?",
+                "UPDATE runs SET progress=CASE WHEN json_type(progress,'$.recovery')='object'
+                 THEN json_set(?1,'$.recovery',progress->'$.recovery') ELSE ?1 END WHERE id=?2",
                 params![detail.to_string(), run],
             )?;
             event(tx, &run, "progress", &detail)?;
@@ -996,6 +1086,9 @@ fn task(tx: &Transaction, owner: &Ownership, action: Action) -> Result<Value> {
         }
         Action::Submit(report) => {
             let row = run_by_id(tx, &run)?;
+            if let Some(receipt) = recovery::submit(tx, &row, &report)? {
+                return Ok(receipt);
+            }
             if report["status"] == "completed"
                 && (row["execution"]["request"]["sessionPolicy"] == "fixed"
                     || row["phase"] == "verify")

@@ -158,7 +158,8 @@ impl Store {
             let mut query = tx.prepare_cached(
                 "SELECT id,run,body->>'$.kind',body->>'$.summary',body->>'$.sender'
                  FROM agent_messages WHERE workflow=? AND recipient='main'
-                 AND acknowledged_at IS NULL AND body->>'$.kind' IN ('decision','conflict')
+                 AND acknowledged_at IS NULL AND (body->>'$.kind' IN ('decision','conflict')
+                    OR (body->>'$.kind'='recovery' AND id IN (SELECT id FROM wake_queue)))
                  ORDER BY sequence LIMIT 20",
             )?;
             let requests = query
@@ -215,6 +216,19 @@ impl Store {
                 }
                 if node["lastAttempt"].is_object()
                     || node["expired"] == true
+                    || matches!(
+                        node["assistance"]["status"].as_str(),
+                        Some(
+                            "user"
+                                | "paused"
+                                | "created"
+                                | "sending"
+                                | "waiting"
+                                | "queued"
+                                | "failed"
+                                | "reconcile"
+                        )
+                    )
                     || (node["status"] == "review" && node["autoPending"] != true)
                     || (node["status"] == "blocked" && node["run"].is_string())
                     || (node["status"] == "queued"

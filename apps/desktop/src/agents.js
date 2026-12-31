@@ -441,7 +441,7 @@ async function openComposerSession(reply){
   }
 }
 
-const defaultAssistance={reviewer:'main',scope:'stage',autoResume:true,remember:false,allowNetwork:false,foregroundNetwork:[]}
+const defaultAssistance={reviewer:'main',scope:'stage',autoResume:true,remember:false,allowNetwork:false,allowDeviceTests:false,backgroundNetwork:[],foregroundNetwork:[]}
 const networkPurposes=localizedLabels({local:'本机通信',dependencies:'依赖下载',external:'外网访问',upload:'上传发布'})
 const assistanceScopes=localizedLabels({background:'仅后台重试',action:'单项操作',stage:'当前阶段',task:'允许接管开发任务'})
 function effectiveAssistance(flow){
@@ -481,16 +481,21 @@ function assistanceFields(saved,inherited=false){
       ${field(tr('协助范围'),select('scope',assistanceScopes))}
     </div>
     <div class="col" id="assist-options">
-      ${toggle('autoResume',tr('前台提交成功后自动恢复后台'))}
+      ${toggle('autoResume',tr('前台完成或遇到可恢复的失败后自动续作'))}
       ${toggle('remember',tr('本次领取期间记住相同命令、目录和能力的前台批准'))}
-      <details id="assist-network-options">
+      <details id="assist-network-options" open>
         <summary>${tr('联网审批')}</summary>
         <div class="col">
+          <strong>${tr('优先交回后台')}</strong>
+          <small>${tr('勾选后，总 Agent 可按用途批准下一次隔离 Codex 进程完整联网。授权覆盖整个进程，包括外网访问。')}</small>
+          <div class="row">${['local','dependencies'].map(key=>
+            `<label class="check"><input type="checkbox" name="assist-background-purpose" value="${key}" ${policy.backgroundNetwork.includes(key)?'checked':''}>${networkPurposes[key]}</label>`).join('')}
+            ${toggle('allowNetwork',tr('外网访问及未分类申请'))}</div>
           <small>${tr('允许总 Agent 审批以下前台用途。实际访问由宿主控制，上传发布需逐次确认。')}</small>
           <div class="row">${['local','dependencies','external'].map(key=>
             `<label class="check"><input type="checkbox" name="assist-purpose" value="${key}" ${policy.foregroundNetwork.includes(key)?'checked':''}>${networkPurposes[key]}</label>`).join('')}</div>
-          ${toggle('allowNetwork',tr('允许总 Agent 批准隔离 Codex 任务单次联网'))}
-          <small>${tr('后台联网覆盖下一次完整进程。本机通信和依赖下载等限定用途通过前台协助处理。')}</small>
+          ${toggle('allowDeviceTests',tr('允许总 Agent 审批设备测试所需的本机通信'))}
+          <small>${tr('仅限前台设备测试。其他本机通信与后台联网可分别授权。')}</small>
         </div>
       </details>
       <label class="check"><input type="checkbox" name="assist-verifier" ${policy.verificationSession?'checked':''}>${tr('指定独立验收协助会话')}</label>
@@ -537,6 +542,7 @@ function wireAssistanceFields(){
     fields['assist-autoResume'].disabled=scope.value==='background'
     fields['assist-remember'].disabled=!['stage','action'].includes(scope.value)
     fields['assist-allowNetwork'].disabled=reviewer!=='main'
+    fields['assist-allowDeviceTests'].disabled=reviewer!=='main'||scope.value==='background'
     $('assist-network-options').hidden=reviewer!=='main'
     for(const purpose of modal.querySelectorAll('[name="assist-purpose"]'))purpose.disabled=scope.value==='background'
     fields['assist-verifier'].disabled=scope.disabled||scope.value==='background'
@@ -550,9 +556,15 @@ function readAssistance(form,prior=defaultAssistance){
   if(reviewer==='off')return {...prior,reviewer}
   const scope=form.get('assist-scope')
   const policy={...prior,reviewer,scope}
-  if(reviewer==='main')policy.allowNetwork=form.has('assist-allowNetwork')
+  if(reviewer==='main'){
+    policy.allowNetwork=form.has('assist-allowNetwork')
+    policy.backgroundNetwork=form.getAll('assist-background-purpose')
+  }
   if(scope==='background')return policy
-  if(reviewer==='main')policy.foregroundNetwork=form.getAll('assist-purpose')
+  if(reviewer==='main'){
+    policy.foregroundNetwork=form.getAll('assist-purpose')
+    policy.allowDeviceTests=form.has('assist-allowDeviceTests')
+  }
   policy.autoResume=form.has('assist-autoResume')
   if(scope!=='task')policy.remember=form.has('assist-remember')
   if(form.has('assist-verifier')){

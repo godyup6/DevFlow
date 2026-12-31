@@ -1,4 +1,8 @@
 //! Operating-system services shared by the desktop, CLI, and task runners.
+#[cfg(target_os = "macos")]
+mod clone_macos;
+#[cfg(target_os = "macos")]
+pub use clone_macos::share_checkout_file;
 mod desktop;
 mod files;
 #[cfg(unix)]

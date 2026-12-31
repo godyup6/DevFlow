@@ -259,6 +259,17 @@ impl Store {
                 tx.execute_batch("DROP TABLE session_requests_old;")?;
             }
         }
+        // Older versions omitted false when saving the setting. A recorded
+        // group edit distinguishes an explicit opt-out from a missing default.
+        tx.execute(
+            "UPDATE project_groups AS g SET config=json_set(config,'$.autoCleanWorktrees',
+               json(coalesce((SELECT request->'$.group.config.autoCleanWorktrees'
+                  FROM run_requests WHERE response->>'$.group.id'=g.id
+                    AND json_type(request,'$.group.config.autoCleanWorktrees') IN ('true','false')
+                  ORDER BY rowid DESC LIMIT 1),'true')))
+             WHERE json_type(config,'$.autoCleanWorktrees') IS NULL",
+            [],
+        )?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
         // Per-connection targeting lets the CLI work in a group without
@@ -283,16 +294,6 @@ impl Store {
               AND w.body->>'$.mainAgent.source'=s.payload->>'$.session.source'
               AND w.body->>'$.mainAgent.cwd'=s.payload->>'$.session.cwd'
               AND NOT EXISTS(SELECT 1 FROM run_requests r WHERE r.id=s.id);
-            CREATE TEMP VIEW current_delegations AS
-            SELECT d.run, CASE WHEN d.detail->>'$.parentRun' IS NOT NULL AND p.id IS NULL
-              THEN json_set(d.detail,'$.parentInactive',json('true')) ELSE d.detail END AS detail
-            FROM run_delegations d LEFT JOIN runs p ON p.id=d.detail->>'$.parentRun'
-              AND p.generation=d.detail->>'$.parentGeneration' AND p.status='claimed'
-              AND p.lease_until>unixepoch() AND p.phase<>'verify';
-            CREATE TEMP VIEW invalid_proxy_leases AS
-            SELECT d.run FROM current_delegations d JOIN runs r ON r.id=d.run
-            WHERE r.phase<>'verify' AND d.detail->>'$.reporter' IS NOT NULL
-              AND d.detail->>'$.parentInactive'=1;
             CREATE TEMP VIEW routed_runs AS SELECT r.rowid AS rowid,r.*,
             (SELECT coalesce(settings->>'$.sourcePolicy','smart') FROM workflow_instances
              WHERE id=r.input->>'$.instanceId') AS source_policy,
@@ -301,6 +302,7 @@ impl Store {
              FROM run_events e WHERE e.run=r.id AND e.kind IN ('dispatch','queued','handoff')
              ORDER BY e.sequence DESC LIMIT 1) AS route FROM runs r;",
         )?;
+        db.execute_batch(LEASE_VIEWS)?;
         db.execute_batch(include_str!("wake_queue.sql"))?;
         let mut store = Self(db);
         store.recover_git()?;
@@ -958,3 +960,15 @@ pub(crate) fn persist(
     )?;
     Ok(revision)
 }
+
+pub(crate) const LEASE_VIEWS: &str = "
+CREATE TEMP VIEW current_delegations AS
+SELECT d.run, CASE WHEN d.detail->>'$.parentRun' IS NOT NULL AND p.id IS NULL
+  THEN json_set(d.detail,'$.parentInactive',json('true')) ELSE d.detail END AS detail
+FROM run_delegations d LEFT JOIN runs p ON p.id=d.detail->>'$.parentRun'
+  AND p.generation=d.detail->>'$.parentGeneration' AND p.status='claimed'
+  AND p.lease_until>unixepoch() AND p.phase<>'verify';
+CREATE TEMP VIEW invalid_proxy_leases AS
+SELECT d.run FROM current_delegations d JOIN runs r ON r.id=d.run
+WHERE r.phase<>'verify' AND d.detail->>'$.reporter' IS NOT NULL
+  AND d.detail->>'$.parentInactive'=1;";

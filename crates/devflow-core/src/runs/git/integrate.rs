@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -212,6 +211,7 @@ impl Store {
         let previous = IntegrationCheck::from_row(row)?;
         let message = delivery_message(&request, row)?;
         for archive in archives {
+            let intact = archive.intact()?;
             let checkout = archive.checkout;
             let root = &checkout.repository;
             checkout.validate()?;
@@ -222,16 +222,29 @@ impl Store {
                     "子工作流集成引用已改变，请核对后重新执行父任务",
                 ));
             }
-            let tree = repo::tree(&checkout.root)?;
-            if tree
-                != repo::git(
-                    root,
-                    &["rev-parse", &format!("{}^{{tree}}", archive.commit)],
-                )?
-                || archive.commit
-                    != repo::git(root, &["rev-parse", "--verify", &archive.reference])?
-                || fs::read(&archive.patch)? != diff::patch(root, &checkout.base, &archive.commit)?
-            {
+            let tree = repo::git(
+                root,
+                &["rev-parse", &format!("{}^{{tree}}", archive.commit)],
+            )?;
+            // Older versions verified in a separate directory. A single-tree
+            // run may now be on the trial merge, while its delta still comes
+            // from the original archived development commit.
+            let trial = previous.find(root).filter(|_| {
+                row["workspace"]["repositories"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["root"] == json!(checkout.root))
+                    })
+            });
+            let expected = if let Some(trial) = trial {
+                trial.verify_ref()?;
+                repo::git(root, &["rev-parse", &format!("{}^{{tree}}", trial.new)])?
+            } else {
+                tree.clone()
+            };
+            if repo::tree(&checkout.root)? != expected || !intact {
                 return Err(Error::invalid(
                     "提交后的隔离目录、Git 引用或补丁已改变，请核对后重新提交验收",
                 ));

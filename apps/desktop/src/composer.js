@@ -9,6 +9,8 @@ let promptKey=''
 const turns=new Map()
 const deliveries=new Map()
 const remindedDeliveries=new Map()
+const permissionReminders=new Map()
+const deliveryTarget=item=>JSON.stringify([item.projectId,item.provider,item.threadId,item.hostScope])
 function canRedeliver(item){
   return item&&item.responseMode==='skill'&&!item.endedAt&&!item.receivedAt&&(
     ['waiting','queued','failed','reconcile'].includes(item.status)||
@@ -18,10 +20,26 @@ function redeliverButton(id){
   return `<button type="button" data-do="redeliver" data-id="${escapeHTML(id)}" class="link" ${canRedeliver(deliveries.get(id))?'':'hidden'}>${tr('重新唤醒')}</button>`
 }
 function remindDeliveries(items){
+  const now=Date.now()/1000
+  const processing=new Set(items.filter(item=>item.kind==='permission'&&!item.endedAt&&
+    (item.status==='assisting'||(['received','approved'].includes(item.status)&&now-item.updatedAt<600))).map(deliveryTarget))
+  const pending=new Set(items.filter(item=>item.kind==='permission'&&canRedeliver(item)).map(deliveryTarget))
+  for(const key of permissionReminders.keys()){
+    if(!pending.has(key))permissionReminders.delete(key)
+  }
+  for(const key of processing){
+    if(pending.has(key)&&permissionReminders.get(key)!==Infinity)permissionReminders.set(key,now)
+  }
   for(const item of items){
     if(!canRedeliver(item)||item.projectId!==data.groupId)continue
     const since=item.delivery?.deferredAt??item.updatedAt
-    if(Date.now()/1000-since<120||remindedDeliveries.get(item.requestId)===since)continue
+    if(now-since<120||remindedDeliveries.get(item.requestId)===since)continue
+    const key=deliveryTarget(item)
+    if(processing.has(key))continue
+    if(item.kind==='permission'){
+      if(now-(permissionReminders.get(key)??0)<120)continue
+      permissionReminders.set(key,Infinity)
+    }
     remindedDeliveries.set(item.requestId,since)
     const flow=data.flows.find(flow=>flow.id===item.workflow)
     toast((flow?.name||tr('工作流'))+' · '+(providerNames[item.provider]||'Agent')+tr(' 超过 2 分钟未签收，可核对原会话后重新唤醒'))
